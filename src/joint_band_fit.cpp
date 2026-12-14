@@ -6,12 +6,15 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <deque>
+#include <functional>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -43,6 +46,89 @@ std::string seconds(double value)
   stream << std::fixed << std::setprecision(1) << value << 's';
   return stream.str();
 }
+
+// Jobs that a busy band worker shares with idle ones. The worker that posts jobs also runs
+// them while it waits, so no extra threads exist beyond the band pool; a worker without a band
+// left takes queued jobs instead of exiting. Only the threads change, never the arithmetic.
+class SharedJobs
+{
+public:
+  void parallelFor(std::size_t count, const std::function<void(std::size_t)>& fn)
+  {
+    if (count <= 1)
+    {
+      for (std::size_t i = 0; i < count; ++i) fn(i);
+      return;
+    }
+    auto pending = std::make_shared<std::atomic<std::size_t>>(count);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (std::size_t i = 1; i < count; ++i)
+        jobs_.push_back([&fn, i, pending, this]() {
+          fn(i);
+          finish(*pending);
+        });
+    }
+    changed_.notify_all();
+    fn(0);
+    finish(*pending);
+    while (pending->load() > 0)
+      if (!runOne())
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        changed_.wait(lock, [&]() { return pending->load() == 0 || !jobs_.empty(); });
+      }
+  }
+
+  // An idle band worker helps until every band is done.
+  void helpUntil(const std::function<bool()>& finished)
+  {
+    while (!finished())
+      if (!runOne())
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        changed_.wait_for(lock, std::chrono::milliseconds(2),
+                          [&]() { return !jobs_.empty() || stopped_; });
+      }
+  }
+
+  void stop()
+  {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopped_ = true;
+    }
+    changed_.notify_all();
+  }
+
+private:
+  bool runOne()
+  {
+    std::function<void()> job;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (jobs_.empty()) return false;
+      job = std::move(jobs_.front());
+      jobs_.pop_front();
+    }
+    job();
+    return true;
+  }
+
+  void finish(std::atomic<std::size_t>& pending)
+  {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      pending.fetch_sub(1);
+    }
+    changed_.notify_all();
+  }
+
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::deque<std::function<void()>> jobs_;
+  bool stopped_ = false;
+};
 
 struct BandTask
 {
@@ -104,7 +190,8 @@ std::string readFile(const std::filesystem::path& path)
 }
 
 BandResult processBand(const BandTask& task, const pcl::PointCloud<pcl::PointNormal>& cloud,
-                       const tpp::MeshTriangles& triangles, const std::vector<int>& labels)
+                       const tpp::MeshTriangles& triangles, const std::vector<int>& labels,
+                       const sr::ParallelFor& parallel_for = sr::serialFor)
 {
   BandResult result;
   result.band = task.band;
@@ -154,7 +241,9 @@ BandResult processBand(const BandTask& task, const pcl::PointCloud<pcl::PointNor
       const double resolution = median(std::move(increments)) / 2;
       result.coordinate_seconds += elapsed(coordinate_start);
       const auto fit_start = Clock::now();
-      sr::JointFitResult fit = sr::fitJoint(sf, rf, strip.normals, strip.area, resolution);
+      sr::JointFitResult fit = sr::fitJoint(sf, rf, strip.normals, strip.area, resolution, {1, 2, 4, 8},
+                                                  sr::kScreenIterations, sr::kFullIterations,
+                                                  sr::kScreenMargin, parallel_for);
       result.fit_seconds += elapsed(fit_start);
       for (const auto& record : fit.records)
       {
@@ -393,6 +482,12 @@ try
     if (!stream) throw std::runtime_error("Cannot write SR support log");
   }
 
+  // Largest bands first, so the slowest fits do not start last. Results keep band order.
+  std::vector<std::size_t> schedule(tasks.size());
+  std::iota(schedule.begin(), schedule.end(), 0);
+  std::stable_sort(schedule.begin(), schedule.end(), [&](std::size_t a, std::size_t b) {
+    return tasks[a].faces.size() > tasks[b].faces.size();
+  });
   std::vector<BandResult> results(tasks.size());
   // PCL enables OpenMP. Eigen may parallelize GEMM as well as our outer band pool.
   // A wide outer pool oversubscribes those inner teams and can be dramatically slower.
@@ -413,6 +508,12 @@ try
             << " band workers; Eigen inner threads=" << eigen_threads << "; preparation=" << seconds(preparation_seconds)
             << "; up to 20 model candidates per component" << std::endl;
   std::atomic<std::size_t> next{0};
+  SharedJobs shared;
+  const sr::ParallelFor share = workers > 1 && eigen_threads == 1
+    ? sr::ParallelFor([&shared](std::size_t count, const std::function<void(std::size_t)>& fn) {
+        shared.parallelFor(count, fn);
+      })
+    : sr::ParallelFor(sr::serialFor);
   std::mutex progress_mutex;
   std::condition_variable progress_changed;
   std::size_t completed = 0;
@@ -438,8 +539,16 @@ try
     pool.emplace_back([&]() {
       for (;;)
       {
-        const std::size_t index = next.fetch_add(1);
-        if (index >= tasks.size()) break;
+        const std::size_t slot = next.fetch_add(1);
+        if (slot >= tasks.size())
+        {
+          shared.helpUntil([&]() {
+            std::lock_guard<std::mutex> lock(progress_mutex);
+            return completed == tasks.size();
+          });
+          break;
+        }
+        const std::size_t index = schedule[slot];
         const auto start = Clock::now();
         {
           std::lock_guard<std::mutex> lock(progress_mutex);
@@ -447,7 +556,7 @@ try
         }
         try
         {
-          results[index] = processBand(tasks[index], *cloud, triangles, labels);
+          results[index] = processBand(tasks[index], *cloud, triangles, labels, share);
         }
         catch (const std::exception& error)
         {
@@ -473,6 +582,7 @@ try
       }
     });
   for (auto& thread : pool) thread.join();
+  shared.stop();
   reporter.join();
   const double parallel_seconds = elapsed(parallel_start);
   {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <queue>
@@ -36,6 +37,11 @@ struct Feature {
   Vec point=Vec::Zero(),axis=Vec::UnitY();
   double angle=0,wide_angle=0,width=0,quality=0;
   bool rounded=false;
+  // Contour arc of the feature node and of its detected interval. A section is cut for ONE seam,
+  // the one through its SR center; a valley elsewhere on the same contour belongs to another seam,
+  // seen through a plane that is not perpendicular to it, and is not this section's weld point.
+  double arc=0,arc_lo=0,arc_hi=0;
+  bool own=true;
   NormalIntersection rays;
   int vote_support=0,vote_total=0;
 };
@@ -120,12 +126,12 @@ inline int alongTrackVote(std::vector<Feature>& features,double radius,int windo
   std::vector<int> neighbors;std::vector<float> distances;int dropped=0;
   for(std::size_t i=0;i<features.size();++i) {
     auto& f=features[i];
-    if(!retainedByNormals(f))continue;
+    if(!f.own||!retainedByNormals(f))continue;
     std::map<int,std::pair<int,float>> matched{{0,{static_cast<int>(i),0}}};
     tree.radiusSearch(static_cast<int>(i),radius,neighbors,distances);
     for(std::size_t k=0;k<neighbors.size();++k) {
       const auto& g=features[neighbors[k]];const int offset=g.station-f.station;
-      if(offset==0||std::abs(offset)>window||g.curve!=f.curve||!g.rays.valid)continue;
+      if(offset==0||std::abs(offset)>window||g.curve!=f.curve||!g.own||!g.rays.valid)continue;
       const auto found=matched.find(offset);
       if(found==matched.end()||distances[k]<found->second.second)matched[offset]={neighbors[k],distances[k]};
     }
@@ -135,62 +141,179 @@ inline int alongTrackVote(std::vector<Feature>& features,double radius,int windo
   }
   return dropped;
 }
-struct WeldChain {std::vector<int> points;bool closed=false;};
-// Display-only joining of consecutive welding points. Points link to their nearest acceptable
-// neighbours on either side, skipping points of the same section and points whose torch approach
-// direction disagrees. The chains only order points for drawing and do not decide what a weld is.
-inline std::vector<WeldChain> chainWelds(const std::vector<Feature>& kept,double radius,double close_radius) {
-  std::vector<WeldChain> chains;if(kept.empty())return chains;
-  const auto approach=[&](int i) {
-    const auto& r=kept[i].rays;const Vec v=r.left_normal+r.right_normal;
-    return v.norm()>1e-12?Vec(v.normalized()):Vec::Zero();
-  };
-  // Each point links to its nearest acceptable point and to the nearest one on the other side,
-  // so evenly spaced points form a chain instead of separate pairs.
-  std::vector<std::vector<int>> links(kept.size());
-  const auto acceptable=[&](std::size_t a,std::size_t b) {
-    return a!=b&&kept[a].section!=kept[b].section&&approach(a).dot(approach(b))>=.5;
-  };
-  for(std::size_t a=0;a<kept.size();++a) {
-    int first=-1,second=-1;double best_first=radius,best_second=radius;
-    for(std::size_t b=0;b<kept.size();++b) {
-      if(!acceptable(a,b))continue;
-      const double d=(kept[b].point-kept[a].point).norm();
-      if(d<best_first) {best_first=d;first=static_cast<int>(b);}
+// Outward seam normal: bisector of both outward flank normals in the section plane. It leaves
+// the groove where a torch enters it, so the torch axis points along -normal.
+inline Vec seamNormal(const Feature& f) {
+  const Vec v=f.rays.left_normal+f.rays.right_normal;
+  return v.norm()>1e-12?Vec(v.normalized()):Vec::Zero();
+}
+struct WeldFrame {Vec tangent=Vec::Zero(),normal=Vec::Zero(),binormal=Vec::Zero();};
+struct WeldPath {
+  std::vector<int> points;          // indices into the kept features, in travel order
+  std::vector<WeldFrame> frames;    // one right-handed frame per point: binormal = tangent x normal
+  bool closed=false;
+  double length=0;
+};
+struct WeldPathOptions {
+  double link_radius=0;      // largest gap bridged inside a curve or between two pieces
+  double duplicate_radius=0; // a point this close to an accepted, aligned point is the same seam
+  double smoothing=0;        // Gaussian sigma (arc length) of the frame directions; 0 = none
+  int max_station_gap=3;     // missing stations bridged inside one SR curve
+  double max_normal_turn_deg=45; // seam normals further apart are different welds (e.g. at a corner)
+};
+// Ordered weld paths with orientation frames.
+// 1. Each SR curve orders its points by station: the SR fit already knows the seam's order, so
+//    neighbours are never guessed from 3D proximity, which zig-zags between nearby traces.
+// 2. Bands overlap, so two curves can trace the same seam. Longer pieces are kept; points of
+//    shorter pieces that repeat an accepted, aligned point are dropped.
+// 3. Pieces are joined end to end, shortest gap first, only when the gap continues both pieces'
+//    travel directions and the seam normals agree. A piece whose ends meet that way is closed.
+// 4. Directions: tangent from the SR section axis, signed along travel; normal from the seam
+//    bisector. Both are smoothed along the path, then made orthonormal.
+inline std::vector<WeldPath> buildWeldPaths(const std::vector<Feature>& kept,const WeldPathOptions& options) {
+  std::vector<WeldPath> paths;if(kept.empty())return paths;
+  const double cos_turn=std::cos(45*M_PI/180),cos_same=std::cos(30*M_PI/180);
+  const double cos_normal=std::cos(options.max_normal_turn_deg*M_PI/180);
+  std::vector<Vec> normal(kept.size());
+  for(std::size_t i=0;i<kept.size();++i)normal[i]=seamNormal(kept[i]);
+  // 1. Runs along each curve.
+  std::map<int,std::vector<int>> by_curve;
+  for(std::size_t i=0;i<kept.size();++i)by_curve[kept[i].curve].push_back(static_cast<int>(i));
+  std::vector<std::vector<int>> runs;
+  for(auto& [curve,ids]:by_curve) {
+    std::stable_sort(ids.begin(),ids.end(),[&](int a,int b){return kept[a].station<kept[b].station;});
+    std::vector<int> run;
+    for(int id:ids) {
+      if(!run.empty()) {
+        const auto& last=kept[run.back()];
+        if(kept[id].station-last.station>options.max_station_gap||
+           (kept[id].point-last.point).norm()>options.link_radius||normal[id].dot(normal[run.back()])<cos_normal) {
+          runs.push_back(std::move(run));run.clear();
+        }
+      }
+      run.push_back(id);
     }
-    if(first<0)continue;
-    const Vec direction=kept[first].point-kept[a].point;
-    for(std::size_t b=0;b<kept.size();++b) {
-      if(!acceptable(a,b)||(kept[b].point-kept[a].point).dot(direction)>0)continue;
-      const double d=(kept[b].point-kept[a].point).norm();
-      if(d<best_second) {best_second=d;second=static_cast<int>(b);}
-    }
-    for(int b:{first,second})if(b>=0&&a<static_cast<std::size_t>(b)) {links[a].push_back(b);links[b].push_back(static_cast<int>(a));}
+    if(!run.empty())runs.push_back(std::move(run));
   }
-  std::vector<bool> visited(kept.size());
-  for(std::size_t begin=0;begin<kept.size();++begin) {
-    if(visited[begin])continue;
-    std::vector<int> component{static_cast<int>(begin)};visited[begin]=true;
-    for(std::size_t at=0;at<component.size();++at)
-      for(int next:links[component[at]])if(!visited[next]) {visited[next]=true;component.push_back(next);}
-    // Walk from an end point so that consecutive entries are linked.
-    int start=component.front();
-    for(int p:component)if(links[p].size()<links[start].size())start=p;
-    std::vector<bool> pending(kept.size(),false);
-    for(int p:component)pending[p]=true;
-    WeldChain chain;int at=start,from=-1;
-    for(;;) {
-      pending[at]=false;chain.points.push_back(at);
-      int next=-1;for(int p:links[at])if(p!=from&&pending[p]) {next=p;break;}
-      if(next<0)break;
-      from=at;at=next;
+  // Travel direction of a point inside a run: its SR axis, signed by the neighbouring points.
+  const auto signedAxis=[&](const std::vector<int>& run,std::size_t k) {
+    Vec chord=Vec::Zero();
+    if(k+1<run.size())chord+=kept[run[k+1]].point-kept[run[k]].point;
+    if(k>0)chord+=kept[run[k]].point-kept[run[k-1]].point;
+    const Vec axis=kept[run[k]].axis;
+    return Vec(chord.dot(axis)<0?-axis:axis);
+  };
+  // 2. Remove repeated traces of an accepted seam (spatial hash of accepted points).
+  std::stable_sort(runs.begin(),runs.end(),[](const auto& a,const auto& b){return a.size()>b.size();});
+  const double cell=std::max(options.duplicate_radius,1e-9);
+  std::map<std::array<long long,3>,std::vector<std::pair<int,Vec>>> accepted;
+  const auto key=[&](const Vec& p){return std::array<long long,3>{
+      static_cast<long long>(std::floor(p.x()/cell)),static_cast<long long>(std::floor(p.y()/cell)),
+      static_cast<long long>(std::floor(p.z()/cell))};};
+  std::vector<std::vector<int>> pieces;
+  for(const auto& run:runs) {
+    std::vector<bool> repeated(run.size(),false);
+    for(std::size_t k=0;k<run.size();++k) {
+      const int id=run[k];const Vec t=signedAxis(run,k);const auto c=key(kept[id].point);
+      for(long long dx=-1;dx<=1&&!repeated[k];++dx)for(long long dy=-1;dy<=1&&!repeated[k];++dy)
+        for(long long dz=-1;dz<=1&&!repeated[k];++dz) {
+          const auto found=accepted.find({c[0]+dx,c[1]+dy,c[2]+dz});if(found==accepted.end())continue;
+          for(const auto& [other,other_t]:found->second)
+            if(kept[other].curve!=kept[id].curve&&(kept[other].point-kept[id].point).norm()<=options.duplicate_radius&&
+               std::abs(other_t.dot(t))>=cos_same&&normal[other].dot(normal[id])>=cos_normal) {repeated[k]=true;break;}
+        }
     }
-    for(int p:component)if(pending[p])chain.points.push_back(p);
-    chain.closed=chain.points.size()>=5&&(kept[chain.points.back()].point-kept[chain.points.front()].point).norm()<close_radius;
-    chains.push_back(std::move(chain));
+    std::vector<int> piece;
+    for(std::size_t k=0;k<=run.size();++k) {
+      if(k<run.size()&&!repeated[k]) {piece.push_back(run[k]);continue;}
+      if(piece.empty())continue;
+      for(std::size_t j=0;j<piece.size();++j)accepted[key(kept[piece[j]].point)].push_back({piece[j],signedAxis(piece,j)});
+      pieces.push_back(std::move(piece));piece.clear();
+    }
   }
-  std::stable_sort(chains.begin(),chains.end(),[](const WeldChain& a,const WeldChain& b) {return a.points.size()>b.points.size();});
-  return chains;
+  // 3. Join pieces end to end. An end's outward direction points away from its piece.
+  struct End {Vec point,out,normal;};
+  const auto endOf=[&](const std::vector<int>& piece,bool tail) {
+    const std::size_t k=tail?piece.size()-1:0;Vec t=signedAxis(piece,k);
+    if(piece.size()==1)t=kept[piece[0]].axis;  // a single point may leave either way
+    return End{kept[piece[k]].point,tail?t:Vec(-t),normal[piece[k]]};
+  };
+  const auto continues=[&](const End& a,const End& b,bool single_a,bool single_b) {
+    // a's outward direction leads to b, and b's outward direction leads back to a.
+    const Vec chord=b.point-a.point;const double length=chord.norm();
+    if(length>options.link_radius||a.normal.dot(b.normal)<cos_normal)return false;
+    if(length<1e-12)return true;
+    const Vec d=chord/length;
+    const double da=single_a?std::abs(a.out.dot(d)):a.out.dot(d),db=single_b?std::abs(b.out.dot(d)):-b.out.dot(d);
+    return da>=cos_turn&&db>=cos_turn;
+  };
+  std::vector<bool> alive(pieces.size(),true);
+  for(;;) {
+    double best=std::numeric_limits<double>::infinity();int bi=-1,bj=-1;bool btail_i=false,btail_j=false;
+    for(std::size_t i=0;i<pieces.size();++i)if(alive[i])for(std::size_t j=i+1;j<pieces.size();++j)if(alive[j])
+      for(bool ti:{false,true})for(bool tj:{false,true}) {
+        const End a=endOf(pieces[i],ti),b=endOf(pieces[j],tj);
+        if(!continues(a,b,pieces[i].size()==1,pieces[j].size()==1))continue;
+        const double d=(a.point-b.point).norm();
+        if(d<best) {best=d;bi=static_cast<int>(i);bj=static_cast<int>(j);btail_i=ti;btail_j=tj;}
+      }
+    if(bi<0)break;
+    auto& a=pieces[bi];auto b=std::move(pieces[bj]);alive[bj]=false;
+    if(!btail_i)std::reverse(a.begin(),a.end());  // join at a's tail
+    if(btail_j)std::reverse(b.begin(),b.end());   // ... to b's head
+    a.insert(a.end(),b.begin(),b.end());
+  }
+  for(std::size_t i=0;i<pieces.size();++i)if(alive[i]) {
+    WeldPath path;path.points=std::move(pieces[i]);
+    if(path.points.size()>=5) {
+      const End head=endOf(path.points,false),tail=endOf(path.points,true);
+      path.closed=continues(tail,head,false,false);
+    }
+    paths.push_back(std::move(path));
+  }
+  // 4. Frames.
+  for(auto& path:paths) {
+    const auto& ids=path.points;const std::size_t n=ids.size();
+    std::vector<double> s(n,0);
+    for(std::size_t k=1;k<n;++k)s[k]=s[k-1]+(kept[ids[k]].point-kept[ids[k-1]].point).norm();
+    path.length=n?s.back():0;
+    const double period=path.closed?path.length+(kept[ids.front()].point-kept[ids.back()].point).norm():0;
+    if(path.closed)path.length=period;
+    std::vector<Vec> tangent(n),raw_normal(n);
+    for(std::size_t k=0;k<n;++k) {
+      Vec chord=Vec::Zero();
+      const auto at=[&](std::ptrdiff_t j){return kept[ids[(j%static_cast<std::ptrdiff_t>(n)+n)%n]].point;};
+      if(path.closed||k+1<n)chord+=at(k+1)-at(k);
+      if(path.closed||k>0)chord+=at(k)-at(static_cast<std::ptrdiff_t>(k)-1);
+      const Vec axis=kept[ids[k]].axis;
+      tangent[k]=chord.norm()>1e-12?Vec(chord.dot(axis)<0?-axis:axis):axis;
+      raw_normal[k]=normal[ids[k]];
+    }
+    const auto smooth=[&](const std::vector<Vec>& v) {
+      if(!(options.smoothing>0))return v;
+      std::vector<Vec> out(n,Vec::Zero());
+      const double reach=3*options.smoothing;
+      for(std::size_t k=0;k<n;++k) {
+        for(std::size_t j=0;j<n;++j) {
+          double d=std::abs(s[j]-s[k]);if(path.closed)d=std::min(d,period-d);
+          if(d>reach)continue;
+          out[k]+=std::exp(-.5*d*d/(options.smoothing*options.smoothing))*v[j];
+        }
+        out[k]=out[k].norm()>1e-12?Vec(out[k].normalized()):v[k];
+      }
+      return out;
+    };
+    tangent=smooth(tangent);raw_normal=smooth(raw_normal);
+    path.frames.resize(n);
+    for(std::size_t k=0;k<n;++k) {
+      auto& f=path.frames[k];f.tangent=tangent[k];
+      Vec m=raw_normal[k]-f.tangent*f.tangent.dot(raw_normal[k]);
+      if(m.norm()<1e-9)m=f.tangent.unitOrthogonal();
+      f.normal=m.normalized();f.binormal=f.tangent.cross(f.normal);
+    }
+  }
+  std::stable_sort(paths.begin(),paths.end(),[](const WeldPath& a,const WeldPath& b){return a.points.size()>b.points.size();});
+  return paths;
 }
 inline std::vector<Feature> features(Section s,double scale) {
   std::vector<Feature> result;
@@ -254,11 +377,28 @@ inline std::vector<Feature> features(Section s,double scale) {
     f.face=s.faces[node-1];f.point=s.points[node];f.axis=s.axis;f.kind=turns[peak].sign;
     f.angle=turns[peak].small;f.wide_angle=turns[peak].large;f.width=s.arc[hi]-s.arc[lo];
     f.quality=f.angle/(f.angle+threshold);f.rounded=f.width>scale;
+    f.arc=s.arc[node];f.arc_lo=s.arc[lo];f.arc_hi=s.arc[hi];
     f.rays=normalIntersection(s,s.arc[lo],s.arc[hi],scale);
     if(f.rays.valid&&f.rays.forward)f.kind=1;
     else if(f.rays.valid&&f.rays.left_distance<0&&f.rays.right_distance<0)f.kind=-1;
     result.push_back(f);
   }
+  // The section's own seam: the feature whose interval, widened by the measuring scale, contains
+  // the contour point nearest the SR center; the nearest such feature when several do.
+  double origin_arc=0,origin_distance=std::numeric_limits<double>::infinity();
+  for(std::size_t i=0;i+1<s.points.size();++i) {
+    const Vec d=s.points[i+1]-s.points[i];const double length=d.norm();
+    const double t=length>1e-20?std::clamp((s.origin-s.points[i]).dot(d)/(length*length),0.,1.):0.;
+    const double distance=(s.points[i]+t*d-s.origin).norm();
+    if(distance<origin_distance) {origin_distance=distance;origin_arc=s.arc[i]+t*length;}
+  }
+  int own=-1;
+  for(std::size_t i=0;i<result.size();++i) {
+    const auto& f=result[i];
+    if(origin_arc<f.arc_lo-scale||origin_arc>f.arc_hi+scale)continue;
+    if(own<0||std::abs(f.arc-origin_arc)<std::abs(result[own].arc-origin_arc))own=static_cast<int>(i);
+  }
+  for(std::size_t i=0;i<result.size();++i)result[i].own=static_cast<int>(i)==own;
   return result;
 }
 

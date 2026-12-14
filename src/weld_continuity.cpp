@@ -80,9 +80,9 @@ try {
     std::size_t kept=0,resolved=0,measured_here=0;
     while(next<measured.size()&&measured[next].section==s.id) {
       const auto& f=measured[next++];++measured_here;
-      eligible_index.push_back(-1);++normal_reasons[f.rays.reason];
+      eligible_index.push_back(-1);++normal_reasons[f.own?f.rays.reason:"other_seam_off_section_center"];
       if(f.rays.valid)++resolved;else ++unresolved_normals;
-      if(wc::retainedByNormals(f)&&2*f.vote_support>=f.vote_total) {
+      if(f.own&&wc::retainedByNormals(f)&&2*f.vote_support>=f.vote_total) {
         eligible_index.back()=candidates.size();candidates.push_back(f);++kept;
         normal_rays.push_back({f.rays.left_origin,f.rays.point});
         normal_rays.push_back({f.rays.right_origin,f.rays.point});
@@ -105,65 +105,65 @@ try {
            <<"; both signed ray distances must be positive and <= "<<wc::kMaxNormalIntersectionDistance
            <<" m in most stations within "<<vote_radius<<" m; vote dropped="
            <<vote_dropped<<std::endl;
-  const auto chains=wc::chainWelds(candidates,vote_radius,3*std::max(step,mesh_scale));
-  std::vector<int> point_weld(candidates.size());
-  for(std::size_t w=0;w<chains.size();++w)for(int i:chains[w].points)point_weld[i]=static_cast<int>(w);
-  const std::size_t closed_welds=static_cast<std::size_t>(std::count_if(chains.begin(),chains.end(),[](const auto& c){return c.closed;}));
+  wc::WeldPathOptions path_options;
+  path_options.link_radius=vote_radius;
+  path_options.duplicate_radius=feature_scale;
+  path_options.smoothing=2*step;
+  const auto paths=wc::buildWeldPaths(candidates,path_options);
+  const std::size_t closed_welds=static_cast<std::size_t>(std::count_if(paths.begin(),paths.end(),[](const auto& p){return p.closed;}));
+  std::size_t written_points=0;
   std::ofstream points(folder/"welds_points.csv");
-  points<<"point,weld,feature,band,curve,station,source_triangle,x,y,z,normal_x,normal_y,normal_z,"
-          "approach_x,approach_y,approach_z\n"<<std::setprecision(17);
-  std::vector<wc::Vec> approach_of(candidates.size());
-  for(std::size_t i=0;i<candidates.size();++i) {
-    const auto& f=candidates[i];
-    wc::Vec normal=wc::Vec::Zero();
-    for(int v:triangles[f.face]) {
-      const wc::Vec n=cloud->points[v].getNormalVector3fMap().cast<double>();
-      if(n.norm()>1e-12)normal+=n.normalized();
+  // One row per weld point in travel order. Frame: tangent = travel direction, normal = outward
+  // seam normal (bisector of both flank normals, the torch axis points along -normal),
+  // binormal = tangent x normal. surface_normal is the raw mesh normal at the contour node.
+  points<<"point,weld,sequence,closed,feature,band,curve,station,source_triangle,x,y,z,"
+          "tangent_x,tangent_y,tangent_z,normal_x,normal_y,normal_z,binormal_x,binormal_y,binormal_z,"
+          "surface_normal_x,surface_normal_y,surface_normal_z\n"<<std::setprecision(17);
+  for(std::size_t w=0;w<paths.size();++w)
+    for(std::size_t k=0;k<paths[w].points.size();++k) {
+      const auto& f=candidates[paths[w].points[k]];const auto& frame=paths[w].frames[k];
+      wc::Vec surface=wc::Vec::Zero();
+      for(int v:triangles[f.face]) {
+        const wc::Vec n=cloud->points[v].getNormalVector3fMap().cast<double>();
+        if(n.norm()>1e-12)surface+=n.normalized();
+      }
+      if(surface.norm()>1e-12)surface.normalize();
+      points<<written_points++<<','<<w<<','<<k<<','<<paths[w].closed<<','<<f.id<<','<<f.band<<','<<f.curve<<','
+            <<f.station<<','<<f.face<<','<<f.point.x()<<','<<f.point.y()<<','<<f.point.z()<<','
+            <<frame.tangent.x()<<','<<frame.tangent.y()<<','<<frame.tangent.z()<<','
+            <<frame.normal.x()<<','<<frame.normal.y()<<','<<frame.normal.z()<<','
+            <<frame.binormal.x()<<','<<frame.binormal.y()<<','<<frame.binormal.z()<<','
+            <<surface.x()<<','<<surface.y()<<','<<surface.z()<<'\n';
     }
-    if(normal.norm()>1e-12)normal.normalize();
-    // The bisector of both outward flank normals leaves the groove where a torch would enter it.
-    wc::Vec approach=f.rays.left_normal+f.rays.right_normal;
-    if(approach.norm()>1e-12)approach.normalize();
-    approach_of[i]=approach;
-    points<<i<<','<<point_weld[i]<<','<<f.id<<','<<f.band<<','<<f.curve<<','<<f.station<<','<<f.face<<','
-          <<f.point.x()<<','<<f.point.y()<<','<<f.point.z()<<','
-          <<normal.x()<<','<<normal.y()<<','<<normal.z()<<','
-          <<approach.x()<<','<<approach.y()<<','<<approach.z()<<'\n';
-  }
   points.close();if(!points)throw std::runtime_error("Cannot write welding points");
   // Joined points are drawn as lines, closed as rings.
   std::vector<std::array<wc::Vec,2>> weld_lines;
-  for(const auto& chain:chains)
-    for(std::size_t k=0;k+1<chain.points.size()||chain.closed&&k<chain.points.size();++k)
-      weld_lines.push_back({candidates[chain.points[k]].point,candidates[chain.points[(k+1)%chain.points.size()]].point});
-  // Each approach direction is a flat arrow lying in the plane of the approach and the weld.
+  for(const auto& path:paths)
+    for(std::size_t k=0;k+1<path.points.size()||path.closed&&k<path.points.size();++k)
+      weld_lines.push_back({candidates[path.points[k]].point,candidates[path.points[(k+1)%path.points.size()]].point});
+  // Each seam normal is a flat arrow lying in the plane of the normal and the travel direction.
   const double arrow_length=8*feature_scale,arrow_spacing=1.5*arrow_length,shaft_half_width=.4*feature_scale,
                head_length=3*feature_scale,head_half_width=1.2*feature_scale;
   std::vector<wc::Vec> vertices;std::vector<std::array<int,3>> faces;
-  for(const auto& chain:chains) {
-    const std::size_t n=chain.points.size();double since=arrow_spacing;
-    for(std::size_t k=0;k<n;++k) {
-      const auto& f=candidates[chain.points[k]];const wc::Vec d=approach_of[chain.points[k]];
-      if(k&&n)since+=(f.point-candidates[chain.points[k-1]].point).norm();
+  for(const auto& path:paths) {
+    double since=arrow_spacing;
+    for(std::size_t k=0;k<path.points.size();++k) {
+      const auto& f=candidates[path.points[k]];const auto& frame=path.frames[k];
+      if(k)since+=(f.point-candidates[path.points[k-1]].point).norm();
       if(since<arrow_spacing)continue;
       since=0;
-      const std::size_t previous=chain.closed?(k+n-1)%n:k?k-1:0,next=chain.closed?(k+1)%n:std::min(k+1,n-1);
-      wc::Vec tangent=candidates[chain.points[next]].point-candidates[chain.points[previous]].point;
-      tangent-=d*d.dot(tangent);
-      if(tangent.norm()<1e-12)tangent=next==previous?d.unitOrthogonal():wc::Vec::Zero();
-      if(tangent.norm()<1e-12)continue;
-      const wc::Vec t=tangent.normalized(),s=d.cross(t),base=f.point+(arrow_length-head_length)*d;
+      const wc::Vec d=frame.normal,side=frame.binormal,base=f.point+(arrow_length-head_length)*d;
       const int v=static_cast<int>(vertices.size());
-      vertices.insert(vertices.end(),{f.point-shaft_half_width*s,f.point+shaft_half_width*s,base-shaft_half_width*s,
-          base+shaft_half_width*s,base-head_half_width*s,base+head_half_width*s,f.point+arrow_length*d});
+      vertices.insert(vertices.end(),{f.point-shaft_half_width*side,f.point+shaft_half_width*side,base-shaft_half_width*side,
+          base+shaft_half_width*side,base-head_half_width*side,base+head_half_width*side,f.point+arrow_length*d});
       faces.insert(faces.end(),{{v,v+1,v+2},{v+1,v+3,v+2},{v+4,v+5,v+6}});
     }
   }
   std::ofstream features(folder/"section_candidates.csv");
-  features<<"feature,band,curve,station,contour_node,source_triangle,x,y,z,kind,feature_kind,turn_deg,wide_turn_deg,width,quality,normal_intersection_valid,normal_kept,normal_reason,left_normal_distance,right_normal_distance,normal_residual,left_origin_x,left_origin_y,left_origin_z,left_normal_x,left_normal_y,left_normal_z,right_origin_x,right_origin_y,right_origin_z,right_normal_x,right_normal_y,right_normal_z,intersection_x,intersection_y,intersection_z,vote_support,vote_total\n"<<std::setprecision(17);
+  features<<"feature,band,curve,station,own_section_seam,contour_node,source_triangle,x,y,z,kind,feature_kind,turn_deg,wide_turn_deg,width,quality,normal_intersection_valid,normal_kept,normal_reason,left_normal_distance,right_normal_distance,normal_residual,left_origin_x,left_origin_y,left_origin_z,left_normal_x,left_normal_y,left_normal_z,right_origin_x,right_origin_y,right_origin_z,right_normal_x,right_normal_y,right_normal_z,intersection_x,intersection_y,intersection_z,vote_support,vote_total\n"<<std::setprecision(17);
   for(const auto& f:measured) {
     const auto& r=f.rays;
-    features<<f.id<<','<<f.band<<','<<f.curve<<','<<f.station<<','<<f.node<<','<<f.face<<','
+    features<<f.id<<','<<f.band<<','<<f.curve<<','<<f.station<<','<<f.own<<','<<f.node<<','<<f.face<<','
             <<f.point.x()<<','<<f.point.y()<<','<<f.point.z()<<','<<(f.kind>0?"valley":"ridge")<<','
             <<(f.rounded?"round_transition_center":"localized_corner")<<','<<f.angle*180/M_PI<<','<<f.wide_angle*180/M_PI<<','
             <<f.width<<','<<f.quality<<','<<r.valid<<','<<(eligible_index[f.id]>=0)<<','<<r.reason<<','
@@ -194,7 +194,11 @@ try {
          <<",\n  \"unresolved_normal_features\": "<<unresolved_normals
          <<",\n  \"normal_retained_sections\": "<<retained_sections<<",\n  \"normal_rejected_sections\": "<<sections.size()-retained_sections
          <<",\n  \"welding_points\": "<<candidates.size()
-         <<",\n  \"welds\": "<<chains.size()<<",\n  \"closed_welds\": "<<closed_welds
+         <<",\n  \"path_points\": "<<written_points
+         <<",\n  \"repeated_trace_points_dropped\": "<<candidates.size()-written_points
+         <<",\n  \"welds\": "<<paths.size()<<",\n  \"closed_welds\": "<<closed_welds
+         <<",\n  \"path_link_radius_m\": "<<path_options.link_radius<<",\n  \"path_duplicate_radius_m\": "<<path_options.duplicate_radius
+         <<",\n  \"path_frame_smoothing_sigma_m\": "<<path_options.smoothing
          <<",\n  \"arrow_length_m\": "<<arrow_length<<",\n  \"arrow_spacing_m\": "<<arrow_spacing
          <<",\n  \"station_step_m\": "<<step<<",\n  \"mesh_scale_m\": "<<mesh_scale<<",\n  \"feature_scale_m\": "<<feature_scale
          <<",\n  \"normal_reason_counts\": {";
@@ -205,6 +209,6 @@ try {
   }
   summary<<"\n  },\n  \"elapsed_seconds\": "<<seconds<<"\n}\n";
   summary.close();if(!summary)throw std::runtime_error("Cannot write continuity summary");
-  std::cout<<"Welding points="<<candidates.size()<<" in "<<chains.size()<<" joined lines ("<<closed_welds<<" closed); elapsed="<<seconds<<"s\n";
+  std::cout<<"Welding points="<<candidates.size()<<" ("<<written_points<<" after removing repeated traces) in "<<paths.size()<<" ordered paths ("<<closed_welds<<" closed); elapsed="<<seconds<<"s\n";
   return 0;
 } catch(const std::exception& e) {std::cerr<<"weld_continuity: "<<e.what()<<'\n';return 1;}

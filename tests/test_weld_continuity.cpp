@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include "weld_continuity.hpp"
@@ -256,26 +257,76 @@ void alongTrackVoteKeepsPersistentFeatures() {
   require(dropped==1&&features[2].vote_support==1&&features[2].vote_total==5,"A lone forward station among rejected neighbours must be dropped");
   require(features[5].vote_support==1&&features[5].vote_total==1,"Without matched neighbours a section keeps its own decision");
 }
-void weldChainsJoinPoints() {
-  const auto rays=wc::intersectNormalRays(wc::Vec(-.002,0,0),wc::Vec(1,0,1),wc::Vec(.002,0,0),wc::Vec(-1,0,1),wc::Vec::UnitY(),.001);
-  const auto point=[&](int section,wc::Vec xyz) {
-    wc::Feature f;f.section=section;f.point=xyz;f.rays=rays;return f;
+void weldPathsFollowSeams() {
+  const auto groove=wc::intersectNormalRays(wc::Vec(-.002,0,0),wc::Vec(1,0,1),wc::Vec(.002,0,0),wc::Vec(-1,0,1),wc::Vec::UnitY(),.001);
+  const auto point=[&](int curve,int station,wc::Vec xyz,wc::Vec axis) {
+    wc::Feature f;f.curve=curve;f.station=station;f.section=curve*1000+station;f.point=xyz;f.axis=axis.normalized();f.rays=groove;return f;
   };
+  wc::WeldPathOptions options;options.link_radius=.0048;options.duplicate_radius=.0012;options.smoothing=.0012;
+  const auto orthonormal=[&](const wc::WeldPath& p) {
+    for(const auto& f:p.frames)
+      if(std::abs(f.tangent.norm()-1)>1e-9||std::abs(f.normal.norm()-1)>1e-9||std::abs(f.tangent.dot(f.normal))>1e-9||
+         (f.tangent.cross(f.normal)-f.binormal).norm()>1e-9)return false;
+    return true;
+  };
+  // Stations out of order and with alternating axis signs: one path, in station order, one direction.
   std::vector<wc::Feature> kept;
-  for(int i=0;i<6;++i)kept.push_back(point(i,{0,i*.0006,0}));
-  auto chains=wc::chainWelds(kept,.0048,.0018);
-  require(chains.size()==1&&chains[0].points.size()==6&&!chains[0].closed,"Evenly spaced points must form one open chain, not pairs");
+  for(int i:{3,0,5,1,4,2})kept.push_back(point(0,i,{0,i*.0006,0},wc::Vec(0,i%2?-1.:1.,0)));
+  auto paths=wc::buildWeldPaths(kept,options);
+  require(paths.size()==1&&paths[0].points.size()==6&&!paths[0].closed&&orthonormal(paths[0]),"One curve must give one ordered path");
+  for(std::size_t k=0;k+1<6;++k) {
+    const auto& a=kept[paths[0].points[k]];const auto& b=kept[paths[0].points[k+1]];
+    require(std::abs(a.station-b.station)==1,"Points must follow the SR station order");
+    require((b.point-a.point).dot(paths[0].frames[k].tangent)>0,"The tangent must point along travel");
+  }
+  for(const auto& f:paths[0].frames)require((f.normal-wc::Vec::UnitZ()).norm()<1e-9,"The normal is the outward seam bisector");
+  // A second, shorter curve repeating the same seam 0.2 mm away is not a second weld.
+  for(int i=1;i<5;++i)kept.push_back(point(1,i,{.0002,i*.0006+.0003,0},wc::Vec::UnitY()));
+  paths=wc::buildWeldPaths(kept,options);
+  require(paths.size()==1&&paths[0].points.size()==6,"A repeated trace from an overlapping band must be dropped");
+  // A continuing curve after a 2 mm gap is joined; a crossing seam at the same end is not.
+  for(int i=0;i<4;++i)kept.push_back(point(2,i,{0,.005+i*.0006,0},-wc::Vec::UnitY()));
+  for(int i=0;i<4;++i)kept.push_back(point(3,i,{.001+i*.0006,.0035,0},wc::Vec::UnitX()));
+  paths=wc::buildWeldPaths(kept,options);
+  require(paths.size()==2&&paths[0].points.size()==10&&paths[1].points.size()==4,"Aligned pieces join, crossing pieces stay apart");
+  for(std::size_t k=0;k+1<paths[0].points.size();++k)
+    require(kept[paths[0].points[k+1]].point.y()>kept[paths[0].points[k]].point.y(),"A joined path keeps one travel direction");
+  // A ring on one curve is closed and its frames are continuous across the closure.
   kept.clear();
-  for(int i=0;i<8;++i) {const double a=2*M_PI*i/8;kept.push_back(point(100+i,{.003*std::cos(a),.003*std::sin(a),0}));}
-  chains=wc::chainWelds(kept,.0048,.003);
-  require(chains.size()==1&&chains[0].closed,"A closed ring of points must be joined and marked closed");
-  auto other=point(200,{.0002,0,.0002});other.rays=wc::intersectNormalRays(wc::Vec(-.002,0,0),wc::Vec(-1,0,1),wc::Vec(.002,0,0),wc::Vec(1,0,1),wc::Vec::UnitY(),.001);
-  kept.push_back(other);
-  chains=wc::chainWelds(kept,.0048,.003);
-  require(chains.size()==2&&chains[1].points.size()==1,"A nearby point with the opposite approach direction must stay separate");
+  for(int i=0;i<24;++i) {
+    const double a=2*M_PI*i/24;
+    kept.push_back(point(5,i,{.004*std::cos(a),.004*std::sin(a),0},{-std::sin(a),std::cos(a),0}));
+  }
+  paths=wc::buildWeldPaths(kept,options);
+  require(paths.size()==1&&paths[0].closed&&paths[0].points.size()==24&&orthonormal(paths[0]),"A ring must be one closed path");
+  // A nearby seam with the opposite normal is a different weld.
+  auto other=point(9,0,{.0002,0,.0002},wc::Vec::UnitY());
+  other.rays=wc::intersectNormalRays(wc::Vec(-.002,0,0),wc::Vec(-1,0,-1),wc::Vec(.002,0,0),wc::Vec(1,0,-1),wc::Vec::UnitY(),.001);
+  kept={point(8,0,{0,0,0},wc::Vec::UnitY()),point(8,1,{0,.0006,0},wc::Vec::UnitY()),other};
+  paths=wc::buildWeldPaths(kept,options);
+  require(paths.size()==2,"Opposite seam normals must not be joined");
+}
+void sectionKeepsItsOwnSeam() {
+  // Two V grooves on one contour; the section was cut for the one through its origin.
+  wc::Section s;s.axis=wc::Vec::UnitY();
+  const auto z=[](double x){return .6*std::min(std::abs(x),std::abs(x-.008));};
+  for(int i=-16;i<=32;++i)s.points.emplace_back(i*.0005,0,z(i*.0005));
+  for(std::size_t i=1;i<s.points.size();++i) {
+    s.faces.push_back(i-1);const wc::Vec d=s.points[i]-s.points[i-1];s.normals.push_back(wc::Vec(-d.z(),0,d.x()).normalized());
+  }
+  for(double origin:{0.,.008}) {
+    s.origin={origin,0,0};
+    const auto found=wc::features(s,.0012);
+    require(std::count_if(found.begin(),found.end(),[](const auto& f){return f.kind==1;})==2,"Both grooves are measured");
+    int own=0;for(const auto& f:found)if(f.own) {++own;require(std::abs(f.point.x()-origin)<1e-9,"The own feature is the one at the section center");}
+    require(own==1,"Exactly one feature belongs to the section's seam");
+  }
+  s.origin={.004,0,.0024};
+  // Cut through the ridge between them: neither groove is this section's weld point.
+  for(const auto& f:wc::features(s,.0012))require(!(f.own&&wc::retainedByNormals(f)),"A section centred on a ridge has no weld point");
 }
 int main()try {
- weldChainsJoinPoints();
+ weldPathsFollowSeams();sectionKeepsItsOwnSeam();
  alongTrackVoteKeepsPersistentFeatures();observedFeatures();normalRayFilter();positionedRaysAndDegeneracies();intersectionDistanceLimit();roundedOpening();flankWindowStartsAtH();filteredSectionsAreBarriers();rejectedCornerIsLocalBarrier();acrossBandsAndGaps();nearbySheets(false);nearbySheets(true);periodicTrack();
  std::cout<<"Global feature-continuity checks passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

@@ -162,15 +162,27 @@ class PipelineLabelsTest(unittest.TestCase):
             with (output / "welds_points.csv").open() as stream:
                 weld_points = list(csv.DictReader(stream))
             self.assertTrue(weld_points)
-            self.assertEqual({point["feature"] for point in weld_points}, retained)
+            # Repeated traces of one seam from overlapping bands are written once.
+            self.assertLessEqual({point["feature"] for point in weld_points}, retained)
+            self.assertEqual(len(weld_points), continuity["path_points"])
+            self.assertEqual(len({point["feature"] for point in weld_points}), len(weld_points))
             weld_ids = {int(point["weld"]) for point in weld_points}
             self.assertEqual(weld_ids, set(range(continuity["welds"])))
+            for weld in weld_ids:
+                sequence = [int(p["sequence"]) for p in weld_points if int(p["weld"]) == weld]
+                self.assertEqual(sequence, list(range(len(sequence))))
+            dot = lambda a, b: sum(x * y for x, y in zip(a, b))
             for point in weld_points:
                 vectors = {prefix: [float(point[prefix + "_" + axis]) for axis in "xyz"]
-                           for prefix in ("normal", "approach")}
+                           for prefix in ("tangent", "normal", "binormal", "surface_normal")}
                 for vector in vectors.values():
-                    self.assertAlmostEqual(math.sqrt(sum(value * value for value in vector)), 1.0, places=6)
-                self.assertGreater(sum(a * b for a, b in zip(vectors["normal"], vectors["approach"])), 0)
+                    self.assertAlmostEqual(math.sqrt(dot(vector, vector)), 1.0, places=6)
+                self.assertAlmostEqual(dot(vectors["tangent"], vectors["normal"]), 0.0, places=6)
+                t, n, b = vectors["tangent"], vectors["normal"], vectors["binormal"]
+                cross = [t[1]*n[2]-t[2]*n[1], t[2]*n[0]-t[0]*n[2], t[0]*n[1]-t[1]*n[0]]
+                for a, c in zip(cross, b):
+                    self.assertAlmostEqual(a, c, places=6)
+                self.assertGreater(dot(vectors["normal"], vectors["surface_normal"]), 0)
                 key = (point["band"], point["curve"], point["station"])
                 xyz = tuple(float(point[axis]) for axis in "xyz")
                 self.assertLess(min(sum((a-b)**2 for a,b in zip(xyz,p))

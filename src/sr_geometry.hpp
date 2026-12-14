@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -26,12 +27,14 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <Eigen/Core>
 #include <Eigen/Eigenvalues>
+#include <Eigen/QR>
 #include <Eigen/SVD>
 #include <Eigen/Sparse>
 #include <Eigen/SparseCholesky>
@@ -1416,10 +1419,15 @@ inline SupportResult interfaceSupport(const std::vector<Eigen::Vector3d>& points
 // closed form and only the transition geometry is optimized (bounded L-BFGS, scientific parity
 // with the reference SciPy call). Model pruning screens every transition candidate and refines
 // only those whose screened score is within the slack of the screened incumbent.
+// Transverse features and their derivatives. A center parameter a only enters through the
+// longitudinal basis column B(:,a), so the derivative of feature c with respect to it is
+// center_derivative(i,c) * B(i,a). Storing the shared factor (n x f), instead of one dense
+// n x f Jacobian per parameter, makes the gradient O(n f) per parameter instead of O(n k f).
 struct FeatureSet
 {
   Eigen::MatrixXd values;
-  std::vector<Eigen::MatrixXd> jacobian;
+  Eigen::MatrixXd center_derivative;  // n x f; empty when the features do not depend on the center
+  Eigen::MatrixXd width_derivative;   // n x f; round family only
 };
 
 inline FeatureSet transverseFeatures(const Eigen::VectorXd& params, const std::string& family,
@@ -1446,62 +1454,42 @@ inline FeatureSet transverseFeatures(const Eigen::VectorXd& params, const std::s
   const Eigen::VectorXd center = (B * params.head(k)).unaryExpr([](double value) { return expit(value); });
   if (family == "sharp")
   {
-    Eigen::VectorXd h(n);
-    for (Eigen::Index i = 0; i < n; ++i)
-      h[i] = hard ? (r[i] >= center[i] ? 1.0 : 0.0) : expit((r[i] - center[i]) / resolution);
     set.values.resize(n, 2);
     set.values.col(0).setOnes();
-    set.values.col(1) = h;
     if (hard)
     {
-      for (int a = 0; a < k; ++a) set.jacobian.push_back(Eigen::MatrixXd::Zero(n, 2));
+      for (Eigen::Index i = 0; i < n; ++i) set.values(i, 1) = r[i] >= center[i] ? 1.0 : 0.0;
       return set;
     }
-    Eigen::VectorXd factor(n);
+    set.center_derivative = Eigen::MatrixXd::Zero(n, 2);
     for (Eigen::Index i = 0; i < n; ++i)
-      factor[i] = -h[i] * (1 - h[i]) * center[i] * (1 - center[i]) / resolution;
-    for (int a = 0; a < k; ++a)
     {
-      Eigen::MatrixXd column = Eigen::MatrixXd::Zero(n, 2);
-      column.col(1) = factor.cwiseProduct(B.col(a));
-      set.jacobian.push_back(column);
+      const double h = expit((r[i] - center[i]) / resolution);
+      set.values(i, 1) = h;
+      set.center_derivative(i, 1) = -h * (1 - h) * center[i] * (1 - center[i]) / resolution;
     }
     return set;
   }
   const double width = expit(params[k]);
-  Eigen::VectorXd h(n), t(n);
+  set.values.resize(n, 3);
+  set.center_derivative = Eigen::MatrixXd::Zero(n, 3);
+  set.width_derivative = Eigen::MatrixXd::Zero(n, 3);
   for (Eigen::Index i = 0; i < n; ++i)
   {
     const double shifted = width / 2 + (1 - width) * center[i];
-    t[i] = (r[i] - shifted) / width + 0.5;
-    h[i] = std::clamp(t[i], 0.0, 1.0);
+    const double t = (r[i] - shifted) / width + 0.5;
+    const double h = std::clamp(t, 0.0, 1.0);
+    set.values(i, 0) = 1.0;
+    set.values(i, 1) = h;
+    set.values(i, 2) = h * (1 - h);
+    if (!(t > 0 && t < 1)) continue;
+    const double inner = (-1.0 / width) * (1 - width) * center[i] * (1 - center[i]);
+    const double dh_width = ((-(0.5 - center[i]) - (t - 0.5)) / width) * width * (1 - width);
+    set.center_derivative(i, 1) = inner;
+    set.center_derivative(i, 2) = (1 - 2 * h) * inner;
+    set.width_derivative(i, 1) = dh_width;
+    set.width_derivative(i, 2) = (1 - 2 * h) * dh_width;
   }
-  set.values.resize(n, 3);
-  set.values.col(0).setOnes();
-  set.values.col(1) = h;
-  set.values.col(2) = h.cwiseProduct(Eigen::VectorXd::Ones(n) - h);
-  Eigen::VectorXd slope(n), inner(n);
-  for (Eigen::Index i = 0; i < n; ++i)
-  {
-    slope[i] = (t[i] > 0 && t[i] < 1) ? 1.0 : 0.0;
-    inner[i] = slope[i] * (-1.0 / width) * (1 - width) * center[i] * (1 - center[i]);
-  }
-  for (int a = 0; a < k; ++a)
-  {
-    const Eigen::VectorXd dh = inner.cwiseProduct(B.col(a));
-    Eigen::MatrixXd column(n, 3);
-    column.col(0).setZero();
-    column.col(1) = dh;
-    column.col(2) = (Eigen::VectorXd::Ones(n) - 2 * h).cwiseProduct(dh);
-    set.jacobian.push_back(column);
-  }
-  Eigen::VectorXd dh_width(n);
-  for (Eigen::Index i = 0; i < n; ++i)
-    dh_width[i] = slope[i] * ((-(0.5 - center[i]) - (t[i] - 0.5)) / width) * width * (1 - width);
-  Eigen::MatrixXd column = Eigen::MatrixXd::Zero(n, 3);
-  column.col(1) = dh_width;
-  column.col(2) = (Eigen::VectorXd::Ones(n) - 2 * h).cwiseProduct(dh_width);
-  set.jacobian.push_back(column);
   return set;
 }
 
@@ -1524,19 +1512,22 @@ inline RegressionResult runRegression(const Eigen::MatrixXd& B, const std::strin
   const int k = static_cast<int>(B.cols());
   const int f = static_cast<int>(features.values.cols());
   const int p = k * f;
+  // Rows scaled by sqrt(w): the Gram matrix is one symmetric rank update and the weighted
+  // residual follows without forming any diagonal-weighted copy of the design.
+  const Eigen::VectorXd root_w = w.cwiseSqrt();
   Eigen::MatrixXd design(n, p);
-  for (Eigen::Index i = 0; i < n; ++i)
-    for (int a = 0; a < k; ++a)
-      for (int c = 0; c < f; ++c)
-        design(i, a * f + c) = B(i, a) * features.values(i, c);
-  const Eigen::MatrixXd weighted_design = w.asDiagonal() * design;
-  const Eigen::MatrixXd gram = design.transpose() * weighted_design;
-  const Eigen::MatrixXd rhs = design.transpose() * (w.asDiagonal() * y);
+  for (int a = 0; a < k; ++a)
+    for (int c = 0; c < f; ++c)
+      design.col(a * f + c) = B.col(a).cwiseProduct(features.values.col(c));
+  const Eigen::MatrixXd scaled = root_w.asDiagonal() * design;
+  Eigen::MatrixXd gram = Eigen::MatrixXd::Zero(p, p);
+  gram.selfadjointView<Eigen::Lower>().rankUpdate(scaled.transpose());
+  gram = gram.selfadjointView<Eigen::Lower>();
+  const Eigen::MatrixXd rhs = scaled.transpose() * (root_w.asDiagonal() * y);
   // Machine-precision regularization is numerical conditioning, not geometric smoothing.
   const double ridge = std::numeric_limits<double>::epsilon() * std::max(1.0, gram.trace());
-  Eigen::MatrixXd system = gram;
-  system.diagonal().array() += ridge;
-  Eigen::LDLT<Eigen::MatrixXd> solver(system);
+  gram.diagonal().array() += ridge;
+  Eigen::LDLT<Eigen::MatrixXd> solver(gram);
   if (solver.info() != Eigen::Success) throw std::runtime_error("singular_normal_equations");
   RegressionResult result;
   result.coefficients = solver.solve(rhs);
@@ -1544,23 +1535,32 @@ inline RegressionResult runRegression(const Eigen::MatrixXd& B, const std::strin
   const Eigen::MatrixXd error = y - design * result.coefficients;
   const Eigen::MatrixXd weighted_error = w.asDiagonal() * error;
   result.rss = weighted_error.cwiseProduct(error).sum();
-  if (full) result.design = std::move(design);
   if (need_gradient)
   {
-    gradient->resize(params.size());
-    for (int j = 0; j < params.size(); ++j)
+    gradient->setZero(params.size());
+    if (features.center_derivative.size())
     {
-      const Eigen::MatrixXd& jacobian = features.jacobian[static_cast<std::size_t>(j)];
-      Eigen::MatrixXd projection = Eigen::MatrixXd::Zero(n, 5);
-      for (int a = 0; a < k; ++a)
+      // fitted_c(i,:) = sum_a B(i,a) coefficients(a*f+c,:), the response carried by feature c.
+      Eigen::MatrixXd fitted_derivative = Eigen::MatrixXd::Zero(n, 5);
+      Eigen::MatrixXd width_projection;
+      if (features.width_derivative.size()) width_projection = Eigen::MatrixXd::Zero(n, 5);
+      for (int c = 0; c < f; ++c)
       {
-        const Eigen::MatrixXd block = jacobian * result.coefficients.block(a * f, 0, f, 5);
-        for (Eigen::Index i = 0; i < n; ++i) projection.row(i) += B(i, a) * block.row(i);
+        Eigen::MatrixXd block(k, 5);
+        for (int a = 0; a < k; ++a) block.row(a) = result.coefficients.row(a * f + c);
+        const Eigen::MatrixXd fitted = B * block;
+        fitted_derivative += features.center_derivative.col(c).asDiagonal() * fitted;
+        if (width_projection.size())
+          width_projection += features.width_derivative.col(c).asDiagonal() * fitted;
       }
       // Golub-Pereyra: the weighted residual is orthogonal to the design columns.
-      (*gradient)[j] = -2.0 * weighted_error.cwiseProduct(projection).sum();
+      const Eigen::VectorXd along = weighted_error.cwiseProduct(fitted_derivative).rowwise().sum();
+      gradient->head(k) = -2.0 * (B.transpose() * along);
+      if (width_projection.size())
+        (*gradient)[k] = -2.0 * weighted_error.cwiseProduct(width_projection).sum();
     }
   }
+  if (full) result.design = std::move(design);
   return result;
 }
 
@@ -1573,16 +1573,33 @@ struct LbfgsResult
 
 using ValueGradient = std::function<std::pair<double, Eigen::VectorXd>(const Eigen::VectorXd&)>;
 
-inline LbfgsResult lbfgsBounded(const ValueGradient& evaluate, Eigen::VectorXd x,
-                                int max_iterations, double ftol, double bound)
+// Complete optimizer state. Running m iterations and then resuming for n more gives exactly the
+// iterates of one run of m + n iterations, so the refinement continues from the screening.
+struct LbfgsState
 {
-  LbfgsResult result;
-  const int n = static_cast<int>(x.size());
-  auto [f, g] = evaluate(x);
+  Eigen::VectorXd x, g;
+  double f = std::numeric_limits<double>::infinity();
   std::vector<Eigen::VectorXd> s_history, y_history;
   std::vector<double> rho_history;
-  bool converged = false;
-  for (int iteration = 0; iteration < max_iterations; ++iteration)
+  bool started = false, stopped = false, converged = false;
+};
+
+inline void lbfgsContinue(const ValueGradient& evaluate, LbfgsState& state, int max_iterations,
+                          double ftol, double bound)
+{
+  Eigen::VectorXd& x = state.x;
+  const int n = static_cast<int>(x.size());
+  if (!state.started)
+  {
+    std::tie(state.f, state.g) = evaluate(x);
+    state.started = true;
+  }
+  double& f = state.f;
+  Eigen::VectorXd& g = state.g;
+  auto& s_history = state.s_history;
+  auto& y_history = state.y_history;
+  auto& rho_history = state.rho_history;
+  for (int iteration = 0; iteration < max_iterations && !state.stopped; ++iteration)
   {
     Eigen::VectorXd projected(n);
     double pgnorm = 0.0;
@@ -1593,7 +1610,7 @@ inline LbfgsResult lbfgsBounded(const ValueGradient& evaluate, Eigen::VectorXd x
     }
     if (pgnorm <= 1e-10)
     {
-      converged = true;
+      state.converged = state.stopped = true;
       break;
     }
     Eigen::VectorXd direction = -g;
@@ -1663,13 +1680,17 @@ inline LbfgsResult lbfgsBounded(const ValueGradient& evaluate, Eigen::VectorXd x
       y_history.clear();
       rho_history.clear();
     }
-    if (!accepted) break;
+    if (!accepted)
+    {
+      state.stopped = true;
+      break;
+    }
     const double change = std::fabs(f - f_new);
     if (change <= ftol * std::max({std::fabs(f), std::fabs(f_new), 1.0}))
     {
       x = std::move(x_new);
       f = f_new;
-      converged = true;
+      state.converged = state.stopped = true;
       break;
     }
     Eigen::VectorXd s_step = x_new - x;
@@ -1691,9 +1712,18 @@ inline LbfgsResult lbfgsBounded(const ValueGradient& evaluate, Eigen::VectorXd x
     f = f_new;
     g = std::move(g_new);
   }
-  result.x = std::move(x);
-  result.fun = f;
-  result.success = converged;
+}
+
+inline LbfgsResult lbfgsBounded(const ValueGradient& evaluate, Eigen::VectorXd x,
+                                int max_iterations, double ftol, double bound)
+{
+  LbfgsState state;
+  state.x = std::move(x);
+  lbfgsContinue(evaluate, state, max_iterations, ftol, bound);
+  LbfgsResult result;
+  result.x = std::move(state.x);
+  result.fun = state.f;
+  result.success = state.converged;
   return result;
 }
 
@@ -1717,6 +1747,16 @@ struct PlanRecord
   bool optimizer_success = false;
 };
 
+// Runs fn(0..count-1); the jobs are independent. The default runs them in order. A caller can
+// pass an executor that shares them with idle workers: each candidate model is computed by
+// exactly the same arithmetic on whichever thread runs it, so the result does not change.
+using ParallelFor = std::function<void(std::size_t, const std::function<void(std::size_t)>&)>;
+
+inline void serialFor(std::size_t count, const std::function<void(std::size_t)>& fn)
+{
+  for (std::size_t i = 0; i < count; ++i) fn(i);
+}
+
 struct JointFitResult
 {
   Model chosen;
@@ -1729,7 +1769,8 @@ inline JointFitResult fitJoint(const std::vector<double>& s, const std::vector<d
                                const std::vector<int>& basis_sizes = {1, 2, 4, 8},
                                int screen_iterations = kScreenIterations,
                                int full_iterations = kFullIterations,
-                               double screen_margin = kScreenMargin)
+                               double screen_margin = kScreenMargin,
+                               const ParallelFor& parallel_for = serialFor)
 {
   const Eigen::Index n = static_cast<Eigen::Index>(s.size());
   if (n < 6) throw std::runtime_error("insufficient_surface_samples");
@@ -1818,7 +1859,12 @@ inline JointFitResult fitJoint(const std::vector<double>& s, const std::vector<d
     RegressionResult regression = runRegression(plan.B, plan.family, plan.smooth_degree, parameters,
                                                 r, y, w, resolution, true,
                                                 plan.family == "sharp", false, nullptr);
-    Eigen::JacobiSVD<Eigen::MatrixXd> svd(regression.design, Eigen::ComputeThinV);
+    // The design's singular values equal those of R in design = QR (p x p instead of n x p).
+    const Eigen::HouseholderQR<Eigen::MatrixXd> qr(regression.design);
+    const Eigen::Index cols = regression.design.cols();
+    const Eigen::MatrixXd R = qr.matrixQR().topRows(std::min(cols, regression.design.rows()))
+                                .template triangularView<Eigen::Upper>();
+    Eigen::JacobiSVD<Eigen::MatrixXd> svd(R);
     const Eigen::VectorXd& singular = svd.singularValues();
     const double tolerance =
       singular.size() ? singular[0] * std::max(regression.design.rows(), regression.design.cols()) *
@@ -1846,15 +1892,14 @@ inline JointFitResult fitJoint(const std::vector<double>& s, const std::vector<d
     model.optimizer_success = success;
     return model;
   };
-  const auto optimize = [&](const FitPlan& plan, const Eigen::VectorXd& start, int iterations) {
-    const ValueGradient evaluate = [&](const Eigen::VectorXd& parameters) {
+  const auto evaluatorFor = [&](const FitPlan& plan) -> ValueGradient {
+    return [&](const Eigen::VectorXd& parameters) {
       Eigen::VectorXd gradient(parameters.size());
       const RegressionResult regression = runRegression(plan.B, plan.family, plan.smooth_degree,
                                                         parameters, r, y, w, resolution, false,
                                                         false, true, &gradient);
       return std::make_pair(regression.rss, gradient);
     };
-    return lbfgsBounded(evaluate, start, iterations, 1e-10, 7.0);
   };
   const auto startsFor = [&](const FitPlan& plan) {
     std::vector<Eigen::VectorXd> out;
@@ -1881,50 +1926,95 @@ inline JointFitResult fitJoint(const std::vector<double>& s, const std::vector<d
       }
     return out;
   };
-  const auto bestOf = [&](const FitPlan& plan, int iterations) {
-    LbfgsResult best;
-    bool first = true;
-    for (const auto& start : startsFor(plan))
-    {
-      LbfgsResult trial = optimize(plan, start, iterations);
-      if (first || trial.fun < best.fun)
-      {
-        best = std::move(trial);
-        first = false;
-      }
-    }
-    return best;
+  // The lowest objective over a plan's starts; the first start wins ties.
+  const auto bestOf = [](const std::vector<LbfgsState>& states) {
+    std::size_t best = 0;
+    for (std::size_t i = 1; i < states.size(); ++i)
+      if (states[i].f < states[best].f) best = i;
+    LbfgsResult result;
+    result.x = states[best].x;
+    result.fun = states[best].f;
+    result.success = states[best].converged;
+    return result;
   };
 
   std::vector<std::optional<Model>> entries(plans.size());
   std::vector<std::optional<Model>> screened(plans.size());
+  // Exceptions from a job are rethrown here in job order, as the serial loop would have.
+  const auto forEach = [&](std::size_t count, const std::function<void(std::size_t)>& fn) {
+    std::vector<std::exception_ptr> errors(count);
+    parallel_for(count, [&](std::size_t job) {
+      try { fn(job); }
+      catch (...) { errors[job] = std::current_exception(); }
+    });
+    for (const auto& error : errors)
+      if (error) std::rethrow_exception(error);
+  };
+  std::vector<std::size_t> nonlinear;
   for (std::size_t index = 0; index < plans.size(); ++index)
     if (plans[index].family == "smooth")
       entries[index] = modelOf(plans[index], Eigen::VectorXd(), true);
-  for (std::size_t index = 0; index < plans.size(); ++index)
+    else
+      nonlinear.push_back(index);
+  // One job per (plan, start); costliest plans (more basis functions) first.
+  std::stable_sort(nonlinear.begin(), nonlinear.end(),
+                   [&](std::size_t a, std::size_t b) { return plans[a].basis > plans[b].basis; });
+  std::vector<std::vector<LbfgsState>> states(plans.size());
+  std::vector<std::pair<std::size_t, std::size_t>> jobs;
+  for (std::size_t index : nonlinear)
   {
-    if (plans[index].family == "smooth") continue;
-    const LbfgsResult trial = bestOf(plans[index], screen_iterations);
-    screened[index] = modelOf(plans[index], trial.x, trial.success);
+    for (auto& start : startsFor(plans[index]))
+    {
+      LbfgsState state;
+      state.x = std::move(start);
+      states[index].push_back(std::move(state));
+      jobs.emplace_back(index, states[index].size() - 1);
+    }
   }
+  forEach(jobs.size(), [&](std::size_t job) {
+    const auto [index, start] = jobs[job];
+    lbfgsContinue(evaluatorFor(plans[index]), states[index][start], screen_iterations, 1e-10, 7.0);
+  });
+  forEach(nonlinear.size(), [&](std::size_t job) {
+    const std::size_t index = nonlinear[job];
+    const LbfgsResult trial = bestOf(states[index]);
+    screened[index] = modelOf(plans[index], trial.x, trial.success);
+  });
   double incumbent = std::numeric_limits<double>::infinity();
   for (const auto& entry : entries)
     if (entry) incumbent = std::min(incumbent, entry->score);
   for (const auto& entry : screened)
     if (entry) incumbent = std::min(incumbent, entry->score);
-  for (std::size_t index = 0; index < plans.size(); ++index)
+  std::vector<std::size_t> refine;
+  for (std::size_t index : nonlinear)
   {
-    if (plans[index].family == "smooth") continue;
-    if (screened[index]->score <= incumbent + screen_margin)
-    {
-      const LbfgsResult trial = bestOf(plans[index], full_iterations);
-      entries[index] = modelOf(plans[index], trial.x, trial.success);
-    }
+    if (screened[index]->score <= incumbent + screen_margin) refine.push_back(index);
+    else entries[index] = screened[index];
+  }
+  // Refinement resumes each start where its screening stopped: the same iterates as a fresh
+  // run of full_iterations, without repeating the first screen_iterations.
+  const bool resume = full_iterations >= screen_iterations;
+  jobs.clear();
+  for (std::size_t index : refine)
+    for (std::size_t start = 0; start < states[index].size(); ++start) jobs.emplace_back(index, start);
+  forEach(jobs.size(), [&](std::size_t job) {
+    const auto [index, start] = jobs[job];
+    LbfgsState& state = states[index][start];
+    if (resume)
+      lbfgsContinue(evaluatorFor(plans[index]), state, full_iterations - screen_iterations, 1e-10, 7.0);
     else
     {
-      entries[index] = screened[index];
+      LbfgsState restart;
+      restart.x = startsFor(plans[index])[start];
+      lbfgsContinue(evaluatorFor(plans[index]), restart, full_iterations, 1e-10, 7.0);
+      state = std::move(restart);
     }
-  }
+  });
+  forEach(refine.size(), [&](std::size_t job) {
+    const std::size_t index = refine[job];
+    const LbfgsResult trial = bestOf(states[index]);
+    entries[index] = modelOf(plans[index], trial.x, trial.success);
+  });
   JointFitResult result;
   double smooth_best = std::numeric_limits<double>::infinity();
   double fold_best = std::numeric_limits<double>::infinity();

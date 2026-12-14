@@ -39,49 +39,14 @@
 #include <pcl/search/kdtree.h>
 #include <pcl/segmentation/region_growing.h>
 
-namespace
-{
-double env_d(const char* name, double def)
-{
-  const char* v = std::getenv(name);
-  return v ? std::atof(v) : def;
-}
+#include "label_propagation.hpp"
+#include "point_cloud_io.hpp"
+#include "region_growing.hpp"
+#include "segmentation_labels.hpp"
 
-int env_i(const char* name, int def)
-{
-  const char* v = std::getenv(name);
-  return v ? std::atoi(v) : def;
-}
-
-// Run the official pcl::RegionGrowing for one smoothness threshold and return the clusters.
-// This is the only place the segmentation parameters are bound; both the single run and the
-// smoothness sweep go through it.
-std::vector<pcl::PointIndices> runRegionGrowing(const pcl::PointCloud<pcl::PointNormal>::Ptr& cloud,
-                                                const pcl::PointCloud<pcl::Normal>::Ptr& normals,
-                                                const pcl::search::KdTree<pcl::PointNormal>::Ptr& tree,
-                                                int neighbor_k,
-                                                double smoothness_deg,
-                                                double curvature_threshold,
-                                                int min_cluster_size,
-                                                int max_cluster_size,
-                                                pcl::PointCloud<pcl::PointXYZRGB>::Ptr* colored_out = nullptr)
-{
-  pcl::RegionGrowing<pcl::PointNormal, pcl::Normal> rg;
-  rg.setMinClusterSize(min_cluster_size);
-  rg.setMaxClusterSize(max_cluster_size);
-  rg.setSearchMethod(tree);
-  rg.setNumberOfNeighbours(neighbor_k);
-  rg.setInputCloud(cloud);
-  rg.setInputNormals(normals);
-  rg.setSmoothnessThreshold(static_cast<float>(smoothness_deg / 180.0 * M_PI));
-  rg.setCurvatureThreshold(static_cast<float>(curvature_threshold));
-  std::vector<pcl::PointIndices> clusters;
-  rg.extract(clusters);
-  if (colored_out)
-    *colored_out = rg.getColoredCloud();
-  return clusters;
-}
-}  // namespace
+using tpp::env_d;
+using tpp::env_i;
+using tpp::runRegionGrowing;
 
 int main(int argc, char** argv)
 {
@@ -95,14 +60,12 @@ int main(int argc, char** argv)
   const double smoothness_deg = env_d("SMOOTH_DEG", 5.0);
   const double curvature_threshold = env_d("CURV_THRESH", 0.05);
   const int min_cluster_size = env_i("MIN_CLUSTER", 100);
-  const int max_cluster_size = env_i("MAX_CLUSTER", 1000000);
+  const pcl::uindex_t max_cluster_size = tpp::env_u("MAX_CLUSTER", 1000000);
 
   // 1) Load the point cloud WITH normals (.pcd or .ply). Normals are read, not estimated.
   pcl::PointCloud<pcl::PointNormal>::Ptr cloud(new pcl::PointCloud<pcl::PointNormal>);
-  const bool is_pcd = in_path.size() > 4 && in_path.compare(in_path.size() - 4, 4, ".pcd") == 0;
-  const int rcode = is_pcd ? pcl::io::loadPCDFile<pcl::PointNormal>(in_path, *cloud)
-                           : pcl::io::loadPLYFile<pcl::PointNormal>(in_path, *cloud);
-  if (rcode < 0 || cloud->empty())
+  // Shared loader: same vertex order and float64-PLY support as every downstream stage.
+  if (!tpp::loadPointNormals(in_path, *cloud) || cloud->empty())
   {
     std::cerr << "Failed to load point cloud: " << in_path << std::endl;
     return 1;
@@ -245,11 +208,29 @@ int main(int argc, char** argv)
     std::cout << sizes[i] << (i + 1 < sizes.size() && i + 1 < 10 ? " " : "");
   std::cout << std::endl;
 
-  // 4) Write the colored point cloud (one color per patch).
+  // 4) Complete the labels: graph label propagation re-assigns what region growing left out.
+  std::vector<int> labels = tpp::buildLabels(clusters, cloud->size());
+  if (env_i("REASSIGN", 1) != 0 && !clusters.empty())
+  {
+    const auto reassigned = tpp::labelPropagation(
+        cloud, normals, tree, labels, static_cast<int>(clusters.size()), env_i("REASSIGN_K", neighbor_k),
+        env_d("REASSIGN_ANGLE", 30.0), env_i("REASSIGN_ITERS", 30), env_d("REASSIGN_CONF", 0.0));
+    labels = reassigned.labels;
+    std::cout << "Label propagation: recovered=" << reassigned.recovered
+              << " remaining=" << reassigned.remaining << std::endl;
+  }
+
+  // 5) Write the colored point cloud (one color per patch) and the per-vertex labels.
   if (colored && !colored->empty())
   {
     pcl::io::savePLYFileBinary(out_path, *colored);
     std::cout << "Saved colored segmentation: " << out_path << std::endl;
+  }
+  if (clusters.empty() || !tpp::saveSegmentationLabels(tpp::labelsPathFor(out_path), *cloud, labels,
+                                                        static_cast<int>(clusters.size())))
+  {
+    std::cerr << "Cannot save segmentation labels for " << out_path << std::endl;
+    return 1;
   }
   return 0;
 }
