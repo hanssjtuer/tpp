@@ -1,0 +1,9 @@
+# Build output
+build/
+
+# Generated data
+output/
+
+# Python
+__pycache__/
+*.pyc
