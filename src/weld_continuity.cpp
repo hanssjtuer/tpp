@@ -34,6 +34,18 @@ try {
     if(!index.emplace(status.key(),s.id).second)throw std::runtime_error("Duplicate section");
     sections.push_back(std::move(s));
   }
+  // SR-fitted flank normal axes of every station.
+  {
+    tpp::CsvTable stations((folder/"section_stations.csv").string());
+    if(!stations.columns.count("sr_normal_a_x"))
+      throw std::runtime_error("section_stations.csv has no SR flank normals: rerun joint_band_fit");
+    while(stations.next()) {
+      const auto found=index.find(stations.key());if(found==index.end())continue;
+      auto& s=sections[found->second];
+      s.sr_a={stations.number("sr_normal_a_x"),stations.number("sr_normal_a_y"),stations.number("sr_normal_a_z")};
+      s.sr_b={stations.number("sr_normal_b_x"),stations.number("sr_normal_b_y"),stations.number("sr_normal_b_z")};
+    }
+  }
   tpp::CsvTable segments((folder/"sections_segments.csv").string());
   while(segments.next()) {
     const auto key=segments.key();if(!index.count(key))throw std::runtime_error("Unknown section contour");
@@ -61,11 +73,14 @@ try {
   // Forward normal-ray intersection is the gate BEFORE any association graph. Every station is
   // measured first so that the along-track vote can see the neighbouring stations.
   std::vector<wc::Feature> measured;
-  for(const auto& s:sections)
-    for(auto f:wc::features(s,feature_scale)) {
-      f.id=measured.size();tpp::validateSourcePoint(f.point,f.face,*cloud,triangles);
-      measured.push_back(f);
-    }
+  // One weld point per section, from its SR fit, snapped onto the section contour.
+  std::vector<double> snaps;
+  for(const auto& s:sections) {
+    auto f=wc::srFeature(s,feature_scale);
+    f.id=measured.size();
+    if(f.rays.valid)tpp::validateSourcePoint(f.point,f.face,*cloud,triangles);
+    measured.push_back(f);
+  }
   const double vote_radius=8*std::max(step,mesh_scale);
   const int vote_dropped=wc::alongTrackVote(measured,vote_radius);
   std::vector<wc::Feature> candidates;std::size_t rejected_features=0;
@@ -109,7 +124,9 @@ try {
   path_options.link_radius=vote_radius;
   path_options.duplicate_radius=feature_scale;
   path_options.smoothing=2*step;
-  const auto paths=wc::buildWeldPaths(candidates,path_options);
+  path_options.min_length=5*step;   // 3 mm at the 0.6 mm station step
+  std::size_t short_points_dropped=0;
+  const auto paths=wc::buildWeldPaths(candidates,path_options,&short_points_dropped);
   const std::size_t closed_welds=static_cast<std::size_t>(std::count_if(paths.begin(),paths.end(),[](const auto& p){return p.closed;}));
   std::size_t written_points=0;
   std::ofstream points(folder/"welds_points.csv");
@@ -118,7 +135,7 @@ try {
   // binormal = tangent x normal. surface_normal is the raw mesh normal at the contour node.
   points<<"point,weld,sequence,closed,feature,band,curve,station,source_triangle,x,y,z,"
           "tangent_x,tangent_y,tangent_z,normal_x,normal_y,normal_z,binormal_x,binormal_y,binormal_z,"
-          "surface_normal_x,surface_normal_y,surface_normal_z\n"<<std::setprecision(17);
+          "surface_normal_x,surface_normal_y,surface_normal_z,sr_corner_x,sr_corner_y,sr_corner_z,snap_distance\n"<<std::setprecision(17);
   for(std::size_t w=0;w<paths.size();++w)
     for(std::size_t k=0;k<paths[w].points.size();++k) {
       const auto& f=candidates[paths[w].points[k]];const auto& frame=paths[w].frames[k];
@@ -133,7 +150,9 @@ try {
             <<frame.tangent.x()<<','<<frame.tangent.y()<<','<<frame.tangent.z()<<','
             <<frame.normal.x()<<','<<frame.normal.y()<<','<<frame.normal.z()<<','
             <<frame.binormal.x()<<','<<frame.binormal.y()<<','<<frame.binormal.z()<<','
-            <<surface.x()<<','<<surface.y()<<','<<surface.z()<<'\n';
+            <<surface.x()<<','<<surface.y()<<','<<surface.z()<<','
+            <<f.sr_corner.x()<<','<<f.sr_corner.y()<<','<<f.sr_corner.z()<<','<<f.snap_distance<<'\n';
+      snaps.push_back(std::abs(f.snap_distance));
     }
   points.close();if(!points)throw std::runtime_error("Cannot write welding points");
   // Joined points are drawn as lines, closed as rings.
@@ -160,7 +179,7 @@ try {
     }
   }
   std::ofstream features(folder/"section_candidates.csv");
-  features<<"feature,band,curve,station,own_section_seam,contour_node,source_triangle,x,y,z,kind,feature_kind,turn_deg,wide_turn_deg,width,quality,normal_intersection_valid,normal_kept,normal_reason,left_normal_distance,right_normal_distance,normal_residual,left_origin_x,left_origin_y,left_origin_z,left_normal_x,left_normal_y,left_normal_z,right_origin_x,right_origin_y,right_origin_z,right_normal_x,right_normal_y,right_normal_z,intersection_x,intersection_y,intersection_z,vote_support,vote_total\n"<<std::setprecision(17);
+  features<<"feature,band,curve,station,own_section_seam,contour_node,source_triangle,x,y,z,kind,feature_kind,turn_deg,wide_turn_deg,width,quality,normal_intersection_valid,normal_kept,normal_reason,left_normal_distance,right_normal_distance,normal_residual,left_origin_x,left_origin_y,left_origin_z,left_normal_x,left_normal_y,left_normal_z,right_origin_x,right_origin_y,right_origin_z,right_normal_x,right_normal_y,right_normal_z,intersection_x,intersection_y,intersection_z,vote_support,vote_total,sr_corner_x,sr_corner_y,sr_corner_z,snap_distance\n"<<std::setprecision(17);
   for(const auto& f:measured) {
     const auto& r=f.rays;
     features<<f.id<<','<<f.band<<','<<f.curve<<','<<f.station<<','<<f.own<<','<<f.node<<','<<f.face<<','
@@ -173,7 +192,8 @@ try {
             <<r.right_origin.x()<<','<<r.right_origin.y()<<','<<r.right_origin.z()<<','
             <<r.right_normal.x()<<','<<r.right_normal.y()<<','<<r.right_normal.z()<<','
             <<r.point.x()<<','<<r.point.y()<<','<<r.point.z()<<','
-            <<f.vote_support<<','<<f.vote_total<<'\n';
+            <<f.vote_support<<','<<f.vote_total<<','
+            <<f.sr_corner.x()<<','<<f.sr_corner.y()<<','<<f.sr_corner.z()<<','<<f.snap_distance<<'\n';
   }
   features.close();if(!features)throw std::runtime_error("Cannot write continuity outputs");
   tpp::writeLinePly(folder/"welds_lines.ply",weld_lines,{0,210,90});
@@ -194,8 +214,13 @@ try {
          <<",\n  \"unresolved_normal_features\": "<<unresolved_normals
          <<",\n  \"normal_retained_sections\": "<<retained_sections<<",\n  \"normal_rejected_sections\": "<<sections.size()-retained_sections
          <<",\n  \"welding_points\": "<<candidates.size()
+         <<",\n  \"weld_point_source\": \"sr_flank_corner_snapped_to_mesh\""
+         <<",\n  \"snap_distance_median_m\": "<<wc::median(snaps)
          <<",\n  \"path_points\": "<<written_points
-         <<",\n  \"repeated_trace_points_dropped\": "<<candidates.size()-written_points
+         <<",\n  \"repeated_trace_points_dropped\": "<<candidates.size()-written_points-short_points_dropped
+         <<",\n  \"short_path_points_dropped\": "<<short_points_dropped
+         <<",\n  \"path_min_length_m\": "<<path_options.min_length
+         <<",\n  \"min_corner_angle_deg\": "<<wc::kMinCornerAngleDeg
          <<",\n  \"welds\": "<<paths.size()<<",\n  \"closed_welds\": "<<closed_welds
          <<",\n  \"path_link_radius_m\": "<<path_options.link_radius<<",\n  \"path_duplicate_radius_m\": "<<path_options.duplicate_radius
          <<",\n  \"path_frame_smoothing_sigma_m\": "<<path_options.smoothing

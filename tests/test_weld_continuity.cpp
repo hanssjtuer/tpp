@@ -1,3 +1,4 @@
+#include <functional>
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
@@ -325,7 +326,73 @@ void sectionKeepsItsOwnSeam() {
   // Cut through the ridge between them: neither groove is this section's weld point.
   for(const auto& f:wc::features(s,.0012))require(!(f.own&&wc::retainedByNormals(f)),"A section centred on a ridge has no weld point");
 }
+// A section through z = f(x) in the plane y = 0, with outward normals pointing up into the air.
+wc::Section profile(const std::function<double(double)>& z,double half,double step) {
+  wc::Section s;s.axis=wc::Vec::UnitY();
+  for(double x=-half;x<=half+1e-12;x+=step)s.points.emplace_back(x,0,z(x));
+  for(std::size_t i=1;i<s.points.size();++i) {
+    s.faces.push_back(i-1);const wc::Vec d=s.points[i]-s.points[i-1];s.normals.push_back(wc::Vec(-d.z(),0,d.x()).normalized());
+  }
+  return s;
+}
+void srWeldPointOnMesh() {
+  const wc::Vec left=wc::Vec(1,0,1).normalized(),right=wc::Vec(-1,0,1).normalized();
+  // Sharp 90 degree groove: the fitted flanks meet at the tip, which is on the mesh.
+  auto s=profile([](double x){return std::abs(x);},.006,.0001);
+  s.origin=wc::Vec::Zero();s.sr_a=-right;s.sr_b=left;   // sign-free and in either order
+  auto f=wc::srFeature(s,.0012);
+  require(f.rays.valid&&f.rays.forward&&f.kind==1,"A groove fitted by SR must pass the valley test");
+  require(f.point.norm()<1e-9&&std::abs(f.snap_distance)<1e-9,"A sharp corner is its own mesh point");
+  require((f.rays.left_normal-left).norm()<1e-9&&(f.rays.right_normal-right).norm()<1e-9,"Fitted normals take the outward mesh sign");
+  require((wc::seamNormal(f)-wc::Vec::UnitZ()).norm()<1e-9,"The seam normal bisects both flanks");
+  // Filleted groove of radius R: the corner is behind the fillet; the weld point is its middle.
+  const double R=.002,tangent=R/std::sqrt(2.);
+  s=profile([&](double x){return std::abs(x)<tangent?R*std::sqrt(2.)-std::sqrt(R*R-x*x):std::abs(x);},.008,.0001);
+  s.origin={0,0,R*(std::sqrt(2.)-1)};s.sr_a=left;s.sr_b=right;
+  f=wc::srFeature(s,.0012);
+  require(f.rays.forward,"A filleted groove is a valley");
+  require(f.sr_corner.norm()<2e-5,"The flank lines meet at the virtual sharp corner");
+  require(std::abs(f.point.x())<1e-9&&std::abs(f.point.z()-R*(std::sqrt(2.)-1))<5e-6,"The snapped point is the fillet middle on the mesh");
+  require(std::abs(f.snap_distance-R*(std::sqrt(2.)-1))<2e-5,"The snap moves outward from the corner to the surface");
+  // A convex edge with matching fitted normals is not a groove.
+  s=profile([](double x){return -std::abs(x);},.006,.0001);s.origin=wc::Vec::Zero();
+  s.sr_a=wc::Vec(-1,0,1).normalized();s.sr_b=wc::Vec(1,0,1).normalized();
+  f=wc::srFeature(s,.0012);
+  require(f.rays.valid&&!f.rays.forward&&!wc::retainedByNormals(f),"A convex edge must not become a weld point");
+  // A fit that does not describe this section is rejected rather than trusted.
+  s=profile([](double x){return std::abs(x);},.006,.0001);s.origin=wc::Vec::Zero();
+  s.sr_a=wc::Vec::UnitX();s.sr_b=wc::Vec::UnitX();
+  f=wc::srFeature(s,.0012);
+  require(f.rays.reason=="sr_normals_do_not_match_mesh"&&!wc::retainedByNormals(f),"Mismatched SR normals must be rejected");
+  // A nearly flat, slightly concave surface (10 degrees between flanks) is no seam.
+  const double k=std::tan(5*M_PI/180);
+  s=profile([&](double x){return k*std::abs(x);},.006,.0001);s.origin=wc::Vec::Zero();
+  s.sr_a=wc::Vec(k,0,1).normalized();s.sr_b=wc::Vec(-k,0,1).normalized();
+  f=wc::srFeature(s,.0012);
+  require(f.rays.reason=="flank_normals_nearly_parallel"&&!wc::retainedByNormals(f),"A nearly flat surface must not become a weld point");
+}
+void voteCountsRejectedSections() {
+  const auto forward=wc::intersectNormalRays(wc::Vec(-.002,0,0),wc::Vec(1,0,1),wc::Vec(.002,0,0),wc::Vec(-1,0,1),wc::Vec::UnitY(),.001);
+  std::vector<wc::Feature> features;
+  for(int station=0;station<9;++station) {   // stations 3,4 pass; the rest failed before any ray test
+    wc::Feature f;f.station=station;f.section=station;
+    if(station==3||station==4)f.rays=forward;else f.rays.reason="sr_normals_do_not_match_mesh";
+    features.push_back(f);
+  }
+  wc::alongTrackVote(features);
+  require(features[3].vote_total==5&&features[3].vote_support==2&&features[4].vote_total==5,"Rejected sections vote too");
+  // A long seam with a few failed stations still passes, and short paths are dropped.
+  std::vector<wc::Feature> kept;
+  for(int station=0;station<12;++station) {
+    wc::Feature f;f.id=kept.size();f.station=station;f.section=station;f.curve=station<10?0:1;f.band=f.curve;
+    f.point={0,station<10?station*.0006:.05+station*.0006,0};f.rays=forward;kept.push_back(f);
+  }
+  wc::WeldPathOptions options;options.link_radius=.004;options.duplicate_radius=.0003;options.min_length=.003;
+  std::size_t dropped=0;const auto paths=wc::buildWeldPaths(kept,options,&dropped);
+  require(paths.size()==1&&paths[0].points.size()==10&&dropped==2,"A two-point piece is dropped, the seam is kept");
+}
 int main()try {
+ srWeldPointOnMesh();voteCountsRejectedSections();
  weldPathsFollowSeams();sectionKeepsItsOwnSeam();
  alongTrackVoteKeepsPersistentFeatures();observedFeatures();normalRayFilter();positionedRaysAndDegeneracies();intersectionDistanceLimit();roundedOpening();flankWindowStartsAtH();filteredSectionsAreBarriers();rejectedCornerIsLocalBarrier();acrossBandsAndGaps();nearbySheets(false);nearbySheets(true);periodicTrack();
  std::cout<<"Global feature-continuity checks passed\n";return 0;

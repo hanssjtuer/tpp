@@ -156,9 +156,9 @@ class PipelineLabelsTest(unittest.TestCase):
             observed = {}
             for segment in segments:
                 key = (segment["band"], segment["curve"], segment["station"])
-                observed.setdefault(key, []).extend(
+                observed.setdefault(key, []).append(tuple(
                     tuple(float(segment[axis + suffix]) for axis in "xyz")
-                    for suffix in ("0", "1"))
+                    for suffix in ("0", "1")))
             with (output / "welds_points.csv").open() as stream:
                 weld_points = list(csv.DictReader(stream))
             self.assertTrue(weld_points)
@@ -185,8 +185,14 @@ class PipelineLabelsTest(unittest.TestCase):
                 self.assertGreater(dot(vectors["normal"], vectors["surface_normal"]), 0)
                 key = (point["band"], point["curve"], point["station"])
                 xyz = tuple(float(point[axis]) for axis in "xyz")
-                self.assertLess(min(sum((a-b)**2 for a,b in zip(xyz,p))
-                                    for p in observed[key]), 1e-18)
+                # The SR corner is snapped onto the observed section contour of its station.
+                def to_segment(p, a, b):
+                    d = [y - x for x, y in zip(a, b)]
+                    l2 = dot(d, d)
+                    u = 0.0 if l2 < 1e-30 else max(0.0, min(1.0, dot([q - x for q, x in zip(p, a)], d) / l2))
+                    return sum((q - x - u * e) ** 2 for q, x, e in zip(p, a, d))
+                self.assertLess(min(to_segment(xyz, a, b) for a, b in observed[key]), 1e-18)
+                self.assertTrue(math.isfinite(float(point["snap_distance"])))
             self.assertTrue((output / "welds_lines.ply").is_file())
             self.assertTrue((output / "welds_arrows.ply").is_file())
 

@@ -310,6 +310,47 @@ inline double centerAt(const Model& model, double s)
   return center;
 }
 
+// The fit models each face normal n by its sign-free director (n n^T without its trace), as the
+// 5 components used in fitJoint. The normal of a fitted director is its principal axis; the sign
+// is lost by construction and must come from the mesh.
+inline Eigen::Vector3d directorAxis(const double y[5])
+{
+  const double zz = (1 - std::sqrt(6.0) * y[1]) / 3;
+  const double xx_plus_yy = 1 - zz, xx_minus_yy = std::sqrt(2.0) * y[0];
+  Eigen::Matrix3d m;
+  m(0, 0) = (xx_plus_yy + xx_minus_yy) / 2;
+  m(1, 1) = (xx_plus_yy - xx_minus_yy) / 2;
+  m(2, 2) = zz;
+  m(0, 1) = m(1, 0) = y[2] / std::sqrt(2.0);
+  m(0, 2) = m(2, 0) = y[3] / std::sqrt(2.0);
+  m(1, 2) = m(2, 1) = y[4] / std::sqrt(2.0);
+  const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(m);
+  return solver.eigenvectors().col(2).normalized();
+}
+
+// Fitted normal axes of both sides of a sharp or round transition at longitudinal s in [0, 1]:
+// side a is h = 0 (r below the centre), side b is h = 1. The h(1-h) term of the round family is
+// zero on both sides. Returns false for a smooth model, which has no sides.
+inline bool flankAxes(const Model& model, double s, Eigen::Vector3d& a, Eigen::Vector3d& b)
+{
+  const int features = model.family == "sharp" ? 2 : model.family == "round" ? 3 : 0;
+  if (!features || model.coefficients.size() != static_cast<std::size_t>(model.basis * features * 5))
+    return false;
+  const auto basis = bsplineBasis(s, model.basis);
+  double ya[5] = {0, 0, 0, 0, 0}, yb[5] = {0, 0, 0, 0, 0};
+  for (int k = 0; k < model.basis; ++k)
+    for (int c = 0; c < 5; ++c)
+    {
+      const double constant = model.coefficients[static_cast<std::size_t>((k * features) * 5 + c)];
+      const double step = model.coefficients[static_cast<std::size_t>((k * features + 1) * 5 + c)];
+      ya[c] += basis[static_cast<std::size_t>(k)] * constant;
+      yb[c] += basis[static_cast<std::size_t>(k)] * (constant + step);
+    }
+  a = directorAxis(ya);
+  b = directorAxis(yb);
+  return a.allFinite() && b.allFinite();
+}
+
 // ---------------------------------------------------------------------------------------------
 struct Edge
 {
@@ -921,6 +962,8 @@ struct StationRow
   int band = 0, curve = 0, station = 0, source_triangle = 0;
   double arc = 0.0;
   Eigen::Vector3d point, direction;
+  // Fitted (sign-free) normal axes of the two sides of the transition at this station.
+  Eigen::Vector3d normal_a = Eigen::Vector3d::Zero(), normal_b = Eigen::Vector3d::Zero();
 };
 
 struct PathRow
@@ -1102,6 +1145,7 @@ inline void extractComponent(const Strip& strip, const std::vector<double>& r, c
       row.source_triangle = sources[segment];
       row.point = point;
       row.direction = direction;
+      flankAxes(model, std::clamp(level / strip.span, 0.0, 1.0), row.normal_a, row.normal_b);
       output.stations.push_back(row);
     }
     ++track_count;

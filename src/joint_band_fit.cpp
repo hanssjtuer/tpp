@@ -684,12 +684,16 @@ try
   }
   {
     std::ofstream stream(output / "section_stations.csv");
-    stream << "band,curve,station,arc,source_triangle,x,y,z,tx,ty,tz\n" << std::setprecision(17);
+    stream << "band,curve,station,arc,source_triangle,x,y,z,tx,ty,tz,"
+              "sr_normal_a_x,sr_normal_a_y,sr_normal_a_z,sr_normal_b_x,sr_normal_b_y,sr_normal_b_z\n"
+           << std::setprecision(17);
     for (const auto& row : stations)
       stream << row.band << ',' << row.curve << ',' << row.station << ',' << row.arc << ','
              << row.source_triangle << ',' << row.point.x() << ',' << row.point.y() << ','
              << row.point.z() << ',' << row.direction.x() << ',' << row.direction.y() << ','
-             << row.direction.z() << '\n';
+             << row.direction.z() << ',' << row.normal_a.x() << ',' << row.normal_a.y() << ','
+             << row.normal_a.z() << ',' << row.normal_b.x() << ',' << row.normal_b.y() << ','
+             << row.normal_b.z() << '\n';
     if (!stream) throw std::runtime_error("Cannot write section stations");
   }
   {

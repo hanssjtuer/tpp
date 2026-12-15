@@ -20,6 +20,7 @@ using Vec=CurvePoint;
 struct Section {
   int id=0,band=0,curve=0,station=0;
   Vec origin=Vec::Zero(),axis=Vec::UnitY();
+  Vec sr_a=Vec::Zero(),sr_b=Vec::Zero();   // SR-fitted, sign-free normal axes of both flanks
   std::vector<Vec> points,normals;
   std::vector<int> faces;
   std::vector<double> arc;
@@ -42,6 +43,10 @@ struct Feature {
   // seen through a plane that is not perpendicular to it, and is not this section's weld point.
   double arc=0,arc_lo=0,arc_hi=0;
   bool own=true;
+  // SR weld point: the two fitted flank lines meet at sr_corner; point is that corner moved onto
+  // the real mesh contour along the seam normal, by snap_distance (signed, along the normal).
+  Vec sr_corner=Vec::Zero();
+  double snap_distance=0;
   NormalIntersection rays;
   int vote_support=0,vote_total=0;
 };
@@ -118,25 +123,22 @@ inline bool retainedByNormals(const Feature& f) {
 // A single station's forward intersection is trusted only when most of the features matched to
 // it in the neighbouring stations, itself included, intersect forward as well. On an irregular
 // mesh single stations disagree; a persistent feature does not. Returns the dropped count.
-inline int alongTrackVote(std::vector<Feature>& features,double radius,int window=2) {
-  using Cloud=pcl::PointCloud<pcl::PointXYZ>;
-  auto cloud=Cloud::Ptr(new Cloud);
-  for(const auto& f:features)cloud->push_back(pcl::PointXYZ(f.point.x(),f.point.y(),f.point.z()));
-  pcl::search::KdTree<pcl::PointXYZ> tree;tree.setInputCloud(cloud);
-  std::vector<int> neighbors;std::vector<float> distances;int dropped=0;
-  for(std::size_t i=0;i<features.size();++i) {
-    auto& f=features[i];
+inline int alongTrackVote(std::vector<Feature>& features,double /*radius*/=0,int window=2) {
+  // Every section of the same band and SR curve within the window votes, including those whose
+  // own test failed (no corner, normals not matching the mesh, convex): a lone forward station
+  // among rejected neighbours is noise, not a seam.
+  std::map<std::tuple<int,int,int>,int> at;
+  for(std::size_t i=0;i<features.size();++i)if(features[i].own)
+    at.emplace(std::make_tuple(features[i].band,features[i].curve,features[i].station),static_cast<int>(i));
+  int dropped=0;
+  for(auto& f:features) {
+    f.vote_support=f.vote_total=0;
     if(!f.own||!retainedByNormals(f))continue;
-    std::map<int,std::pair<int,float>> matched{{0,{static_cast<int>(i),0}}};
-    tree.radiusSearch(static_cast<int>(i),radius,neighbors,distances);
-    for(std::size_t k=0;k<neighbors.size();++k) {
-      const auto& g=features[neighbors[k]];const int offset=g.station-f.station;
-      if(offset==0||std::abs(offset)>window||g.curve!=f.curve||!g.own||!g.rays.valid)continue;
-      const auto found=matched.find(offset);
-      if(found==matched.end()||distances[k]<found->second.second)matched[offset]={neighbors[k],distances[k]};
+    for(int offset=-window;offset<=window;++offset) {
+      const auto found=at.find(std::make_tuple(f.band,f.curve,f.station+offset));
+      if(found==at.end())continue;
+      ++f.vote_total;f.vote_support+=retainedByNormals(features[found->second]);
     }
-    f.vote_total=static_cast<int>(matched.size());
-    for(const auto& [_,m]:matched)f.vote_support+=retainedByNormals(features[m.first]);
     if(2*f.vote_support<f.vote_total)++dropped;
   }
   return dropped;
@@ -160,6 +162,7 @@ struct WeldPathOptions {
   double smoothing=0;        // Gaussian sigma (arc length) of the frame directions; 0 = none
   int max_station_gap=3;     // missing stations bridged inside one SR curve
   double max_normal_turn_deg=45; // seam normals further apart are different welds (e.g. at a corner)
+  double min_length=0;       // shorter paths (arc length) are dropped: no weld is that short
 };
 // Ordered weld paths with orientation frames.
 // 1. Each SR curve orders its points by station: the SR fit already knows the seam's order, so
@@ -170,7 +173,8 @@ struct WeldPathOptions {
 //    travel directions and the seam normals agree. A piece whose ends meet that way is closed.
 // 4. Directions: tangent from the SR section axis, signed along travel; normal from the seam
 //    bisector. Both are smoothed along the path, then made orthonormal.
-inline std::vector<WeldPath> buildWeldPaths(const std::vector<Feature>& kept,const WeldPathOptions& options) {
+inline std::vector<WeldPath> buildWeldPaths(const std::vector<Feature>& kept,const WeldPathOptions& options,
+                                            std::size_t* short_points_dropped=nullptr) {
   std::vector<WeldPath> paths;if(kept.empty())return paths;
   const double cos_turn=std::cos(45*M_PI/180),cos_same=std::cos(30*M_PI/180);
   const double cos_normal=std::cos(options.max_normal_turn_deg*M_PI/180);
@@ -312,6 +316,13 @@ inline std::vector<WeldPath> buildWeldPaths(const std::vector<Feature>& kept,con
       f.normal=m.normalized();f.binormal=f.tangent.cross(f.normal);
     }
   }
+  // 5. A piece shorter than min_length is a fragment of noise or of a seam the fit lost.
+  if(short_points_dropped)*short_points_dropped=0;
+  paths.erase(std::remove_if(paths.begin(),paths.end(),[&](const WeldPath& p) {
+    const bool too_short=p.length<options.min_length;
+    if(too_short&&short_points_dropped)*short_points_dropped+=p.points.size();
+    return too_short;
+  }),paths.end());
   std::stable_sort(paths.begin(),paths.end(),[](const WeldPath& a,const WeldPath& b){return a.points.size()>b.points.size();});
   return paths;
 }
@@ -400,6 +411,113 @@ inline std::vector<Feature> features(Section s,double scale) {
   }
   for(std::size_t i=0;i<result.size();++i)result[i].own=static_cast<int>(i)==own;
   return result;
+}
+
+// Weld point and normals from the SR fit, placed on the real mesh.
+// 1. Orientation: the fit gives sign-free normal axes for the two sides. Each is matched to the
+//    side of the section contour whose mesh normals it explains, and takes their outward sign.
+// 2. Flank lines: on each side, the contour segments within [h, 4h] of the SR centre whose mesh
+//    normal lies within 15 degrees of the fitted normal define the flank; its offset along the
+//    fitted normal is their length-weighted median. Using the fitted direction instead of noisy
+//    local normals makes the flank straight by construction.
+// 3. Corner: the two flank lines meet in the section plane. For a sharp groove this is on the
+//    mesh; for a filleted or chamfered groove it lies behind the transition surface.
+// 4. Snap: the corner is moved along the seam normal (bisector of both fitted normals) to its
+//    nearest crossing with the section contour within 4h of the SR centre: an observed mesh point
+//    with its source triangle. Without a crossing the nearest contour point is used.
+// The rays used for the valley test start on the contour at the [h, 2h] windows, as before, but
+// point along the fitted normals.
+// Two flanks whose fitted normals differ by less than this are one surface, not a seam.
+constexpr double kMinCornerAngleDeg=25;
+inline Feature srFeature(Section s,double scale) {
+  Feature f;f.section=s.id;f.band=s.band;f.curve=s.curve;f.station=s.station;f.axis=s.axis;f.own=true;
+  f.rays.reason="sr_normals_missing";
+  if(s.points.size()<3||s.faces.size()+1!=s.points.size()||s.normals.size()!=s.faces.size()||
+     s.sr_a.norm()<.5||s.sr_b.norm()<.5||!(scale>0))return f;
+  s.arc.assign(s.points.size(),0);
+  for(std::size_t i=1;i<s.points.size();++i)s.arc[i]=s.arc[i-1]+(s.points[i]-s.points[i-1]).norm();
+  const Vec axis=s.axis.normalized();
+  const auto inPlane=[&](Vec v){v-=axis*axis.dot(v);return v.norm()>1e-9?Vec(v.normalized()):Vec(Vec::Zero());};
+  double origin_arc=0,best=std::numeric_limits<double>::infinity();
+  for(std::size_t i=0;i+1<s.points.size();++i) {
+    const Vec d=s.points[i+1]-s.points[i];const double l=d.norm();
+    const double t=l>1e-20?std::clamp((s.origin-s.points[i]).dot(d)/(l*l),0.,1.):0.;
+    const double dist=(s.points[i]+t*d-s.origin).norm();
+    if(dist<best) {best=dist;origin_arc=s.arc[i]+t*l;}
+  }
+  f.arc=f.arc_lo=f.arc_hi=origin_arc;
+  // Length-weighted mesh normal of the contour within an arc interval.
+  const auto meshNormal=[&](double lo,double hi) {
+    Vec n=Vec::Zero();
+    for(std::size_t j=0;j<s.faces.size();++j)
+      n+=std::max(0.,std::min(s.arc[j+1],hi)-std::max(s.arc[j],lo))*s.normals[j];
+    return inPlane(n);
+  };
+  const double h=scale;
+  if(origin_arc-2*h<0||origin_arc+2*h>s.arc.back()) {f.rays.reason="insufficient_flank_support";return f;}
+  const Vec mL=meshNormal(origin_arc-2*h,origin_arc-h),mR=meshNormal(origin_arc+h,origin_arc+2*h);
+  Vec a=inPlane(s.sr_a),b=inPlane(s.sr_b);
+  if(mL.norm()<.5||mR.norm()<.5||a.norm()<.5||b.norm()<.5) {f.rays.reason="unresolved_outside_normals";return f;}
+  if(std::abs(a.dot(mL))+std::abs(b.dot(mR))<std::abs(a.dot(mR))+std::abs(b.dot(mL)))std::swap(a,b);
+  const Vec nL=a.dot(mL)<0?Vec(-a):a,nR=b.dot(mR)<0?Vec(-b):b;
+  const double cos_match=std::cos(45*M_PI/180);
+  if(nL.dot(mL)<cos_match||nR.dot(mR)<cos_match) {f.rays.reason="sr_normals_do_not_match_mesh";return f;}
+  f.rays=intersectNormalRays(at(s,origin_arc-1.5*h),nL,at(s,origin_arc+1.5*h),nR,axis,scale);
+  if(f.rays.valid&&f.rays.forward)f.kind=1;else if(f.rays.valid&&f.rays.left_distance<0&&f.rays.right_distance<0)f.kind=-1;
+  f.angle=std::acos(std::clamp(nL.dot(nR),-1.,1.));f.wide_angle=f.angle;f.quality=1;
+  if(f.angle<kMinCornerAngleDeg*M_PI/180) {   // nearly one plane: no seam, only noise decides
+    f.kind=0;f.rays.valid=false;f.rays.reason="flank_normals_nearly_parallel";return f;
+  }
+  // Flank offsets along the fitted normals.
+  const double cos_flank=std::cos(15*M_PI/180);
+  const auto offset=[&](const Vec& n,double lo,double hi,double& value) {
+    std::vector<std::pair<double,double>> samples;double total=0;
+    for(int pass=0;pass<2&&samples.empty();++pass)
+      for(std::size_t j=0;j<s.faces.size();++j) {
+        const double w=std::max(0.,std::min(s.arc[j+1],hi)-std::max(s.arc[j],lo));
+        if(w<=0||(pass==0&&inPlane(s.normals[j]).dot(n)<cos_flank))continue;
+        samples.push_back({n.dot(.5*(s.points[j]+s.points[j+1])),w});
+      }
+    if(samples.empty())return false;
+    std::sort(samples.begin(),samples.end());
+    for(const auto& x:samples)total+=x.second;
+    double run=0;for(const auto& x:samples) {run+=x.second;if(run>=total/2) {value=x.first;break;}}
+    return true;
+  };
+  double dL=0,dR=0;
+  if(!offset(nL,std::max(0.,origin_arc-4*h),origin_arc-h,dL)||!offset(nR,origin_arc+h,std::min(s.arc.back(),origin_arc+4*h),dR)) {
+    f.rays.valid=false;f.rays.reason="insufficient_flank_support";return f;
+  }
+  Eigen::Matrix3d m;m.row(0)=nL.transpose();m.row(1)=nR.transpose();m.row(2)=axis.transpose();
+  if(std::abs(m.determinant())<1e-8) {f.rays.valid=false;f.rays.reason="parallel_or_antiparallel_normals";return f;}
+  f.sr_corner=m.inverse()*Vec(dL,dR,axis.dot(s.origin));
+  const Vec bisector=inPlane(nL+nR),side=axis.cross(bisector);
+  int segment=-1;double best_t=std::numeric_limits<double>::infinity(),best_u=0;
+  for(std::size_t j=0;j+1<s.points.size();++j) {
+    if(s.arc[j+1]<origin_arc-4*h||s.arc[j]>origin_arc+4*h)continue;
+    const double u0=side.dot(s.points[j]-f.sr_corner),u1=side.dot(s.points[j+1]-f.sr_corner);
+    if((u0>0&&u1>0)||(u0<0&&u1<0)||u0==u1)continue;
+    const double u=u0/(u0-u1);
+    const double t=bisector.dot(s.points[j]+u*(s.points[j+1]-s.points[j])-f.sr_corner);
+    if(std::abs(t)<std::abs(best_t)) {best_t=t;segment=static_cast<int>(j);best_u=u;}
+  }
+  if(segment<0) {  // no crossing: nearest contour point in the window
+    double nearest=std::numeric_limits<double>::infinity();
+    for(std::size_t j=0;j+1<s.points.size();++j) {
+      if(s.arc[j+1]<origin_arc-4*h||s.arc[j]>origin_arc+4*h)continue;
+      const Vec d=s.points[j+1]-s.points[j];const double l2=d.squaredNorm();
+      const double u=l2>1e-24?std::clamp((f.sr_corner-s.points[j]).dot(d)/l2,0.,1.):0.;
+      const double dist=(s.points[j]+u*d-f.sr_corner).norm();
+      if(dist<nearest) {nearest=dist;segment=static_cast<int>(j);best_u=u;}
+    }
+  }
+  if(segment<0) {f.rays.valid=false;f.rays.reason="sr_corner_not_on_contour";return f;}
+  f.node=segment;f.face=s.faces[segment];
+  f.point=s.points[segment]+best_u*(s.points[segment+1]-s.points[segment]);
+  f.snap_distance=bisector.dot(f.point-f.sr_corner);
+  f.arc=s.arc[segment]+best_u*(s.arc[segment+1]-s.arc[segment]);
+  f.arc_lo=std::min(f.arc,origin_arc);f.arc_hi=std::max(f.arc,origin_arc);f.width=f.arc_hi-f.arc_lo;
+  return f;
 }
 
 struct SurfaceSegment {Vec a,b;int face=0;};

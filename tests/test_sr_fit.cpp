@@ -101,6 +101,35 @@ void modelSelection()
   }
 }
 
+// The fitted flank normals are the axes of the fitted directors: side a is (0,0,1), side b is
+// (1,0,0) in the synthetic grid, whatever the sign of the input normals.
+void fittedFlankNormals()
+{
+  for (const bool flip : {false, true})
+    for (const char* kind : {"sharp", "round"})
+    {
+      const Synthetic sample = data(kind, false, flip);
+      const auto fit = sr::fitJoint(sample.s, sample.r, sample.normals, sample.areas, .006, {1, 2});
+      Eigen::Vector3d a, b;
+      require(sr::flankAxes(fit.chosen, .5, a, b), "a fold model must give both flank normals");
+      require(std::abs(a.dot(Eigen::Vector3d::UnitZ())) > .999 && std::abs(b.dot(Eigen::Vector3d::UnitX())) > .999,
+              "fitted flank normals must recover both sides");
+    }
+  const Synthetic flat = data("flat");
+  const auto fit = sr::fitJoint(flat.s, flat.r, flat.normals, flat.areas, .01, {1, 2});
+  Eigen::Vector3d a, b;
+  require(!sr::flankAxes(fit.chosen, .5, a, b), "a smooth model has no flanks");
+  // Director round trip.
+  for (const Eigen::Vector3d n : {Eigen::Vector3d(.3, -.5, .81), Eigen::Vector3d(0, 0, 1), Eigen::Vector3d(-1, 1, 0)})
+  {
+    const Eigen::Vector3d u = n.normalized();
+    const double x = u.x(), y = u.y(), z = u.z();
+    const double v[5] = {(x * x - y * y) / std::sqrt(2.0), (x * x + y * y - 2 * z * z) / std::sqrt(6.0),
+                         std::sqrt(2.0) * x * y, std::sqrt(2.0) * x * z, std::sqrt(2.0) * y * z};
+    require(std::abs(std::abs(sr::directorAxis(v).dot(u)) - 1) < 1e-12, "director axis must return the normal");
+  }
+}
+
 struct SupportFixture
 {
   std::vector<Eigen::Vector3d> points;
@@ -211,6 +240,7 @@ int main()
 try
 {
   modelSelection();
+  fittedFlankNormals();
   seedBodyAndEndcaps();
   meshDistanceEndcaps();
   std::cout << "SR fit/support tests passed\n";
